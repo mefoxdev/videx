@@ -6,6 +6,9 @@
 use crate::config::Config;
 use crate::llm::{self, Client, Message, Request};
 use crate::mcp::{Kind, Server, ToolInfo, ToolResult};
+use crate::native::Native;
+use crate::plugin::Plugin;
+use crate::ui::PanelInfo;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -70,7 +73,8 @@ pub struct ServerStatus {
 /// servers have tools of the same name.
 struct Tool {
     exposed: String,
-    server: usize,
+    /// The MCP server it comes from; None: the agent's own (bash, edit, view).
+    server: Option<usize>,
     info: ToolInfo,
 }
 
@@ -79,7 +83,11 @@ pub struct Agent {
     pub project: PathBuf,
     /// Extra text for the system prompt (an editor says which file is open).
     pub context: String,
-    servers: Vec<Server>,
+    servers: Vec<Arc<Server>>,
+    /// The agent's own tools (off: "native": "off").
+    native: Option<Native>,
+    /// Toolsets the model runs through bash (ViDE's videx).
+    plugins: Vec<Plugin>,
     tools: Vec<Tool>,
     client: Client,
     msgs: Vec<Message>,
@@ -93,10 +101,20 @@ You change the project only through your tools; they are the whole world you can
 How to work:
 - Understand before changing: look at the files and everything the request involves.
 - Make the smallest change that does what was asked, in the style of the project.
-- After a change, use the tools that check and test (when the servers offer them) and fix what you find. Say plainly what you could not verify.
+- After a change, use the tools that check and test (the project's own: a plugin's checks, its build, its tests) and fix what you find. Say plainly what you could not verify.
 - Changes may be kept in a history that waits for the author's review: never accept a review yourself unless the author asked for it.
 - Do not invent features of an engine or a format: look them up with the tools that give documentation.
 - Answer in the language the author writes in. Be brief: say what you changed and what the author should look at.
+";
+
+const PLUGIN_DEV_PROMPT: &str = "
+## This folder is a videx plugin
+It has plugin.json: a program that speaks MCP over stdio, whose tools go to the agent and whose panels (the videx/ui extension) go to the videx window. Change it with edit, build it with bash (the build command of plugin.json, like `go build -o plugin .`) and fix what the build says. Then the author presses Reload in the panel bar to start the new version. The protocol:
+
+";
+
+const NATIVE_PROMPT: &str = "## Your own tools
+bash runs a command in the project folder, edit changes a file, view shows a file or a picture. Through bash you reach everything the project has: its plugin (below, when there is one), its engine and its build. Find out what kind of project it is first (a ViDE project has project.vide.json; Godot: project.godot, check with `godot --headless --check-only` or run with `godot --headless --quit-after N`; Phaser and other web games: package.json, use its npm scripts). Read before you edit; never guess a file's content.
 ";
 
 impl Agent {
@@ -108,16 +126,45 @@ impl Agent {
     ) -> (Agent, Vec<ServerStatus>) {
         let mut servers = vec![];
         let mut status = vec![];
-        for sc in config.servers().iter().filter(|s| s.applies_to(&project)) {
+        let collected = crate::plugins::collect(&config, &project);
+        let (list, errors) = (&collected.servers, collected.errors.clone());
+        for e in errors {
+            status.push(ServerStatus {
+                name: e.split(':').next().unwrap_or("plugin").to_string(),
+                tools: vec![],
+                error: Some(e),
+                stderr: vec![],
+            });
+        }
+        for sc in list
+            .iter()
+            .filter(|s| s.applies_to(&project) || !s.plugin_dir.is_empty())
+        {
             match Server::connect(sc, &project) {
                 Ok(s) => {
+                    let panels = crate::ui::panels_of(&s.name, &s.capabilities);
                     status.push(ServerStatus {
                         name: s.name.clone(),
-                        tools: s.tools.iter().map(|t| t.name.clone()).collect(),
+                        tools: if s.panels_only {
+                            vec![]
+                        } else {
+                            s.tools.iter().map(|t| t.name.clone()).collect()
+                        },
                         error: None,
-                        stderr: vec![],
+                        stderr: if panels.is_empty() {
+                            vec![]
+                        } else {
+                            vec![format!(
+                                "panels: {}",
+                                panels
+                                    .iter()
+                                    .map(|p| p.title.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )]
+                        },
                     });
-                    servers.push(s);
+                    servers.push(Arc::new(s));
                 }
                 Err(e) => status.push(ServerStatus {
                     name: sc.name.clone(),
@@ -127,7 +174,59 @@ impl Agent {
                 }),
             }
         }
-        let tools = expose(&servers);
+        let native = config.native_on().then(|| Native::new(&config, &project));
+        if let Some(n) = &native {
+            status.insert(
+                0,
+                ServerStatus {
+                    name: "videx".into(),
+                    tools: n.tools().into_iter().map(|t| t.name).collect(),
+                    error: None,
+                    stderr: vec![n.note.clone()],
+                },
+            );
+        }
+        let mut plugins = vec![];
+        for pc in collected.toolsets.iter().filter(|p| p.applies_to(&project)) {
+            if servers.iter().any(|s| s.name == pc.name && !s.panels_only) {
+                continue; // its MCP server was turned on instead
+            }
+            if native.is_none() {
+                status.push(ServerStatus {
+                    name: pc.name.clone(),
+                    tools: vec![],
+                    error: Some(format!(
+                        "{}: a plugin needs bash (\"native\" is off)",
+                        pc.name
+                    )),
+                    stderr: vec![],
+                });
+                continue;
+            }
+            match Plugin::load(pc, &project) {
+                Ok(p) => {
+                    let mut stderr = vec![format!("bash: {} <tool> ...", p.shell_prefix())];
+                    // the same plugin's panels: one entry for both
+                    if let Some(i) = status.iter().position(|st| st.name == p.name) {
+                        stderr.extend(status.remove(i).stderr);
+                    }
+                    status.push(ServerStatus {
+                        name: p.name.clone(),
+                        tools: p.tools.iter().map(|t| t.0.clone()).collect(),
+                        error: None,
+                        stderr,
+                    });
+                    plugins.push(p);
+                }
+                Err(e) => status.push(ServerStatus {
+                    name: pc.name.clone(),
+                    tools: vec![],
+                    error: Some(e),
+                    stderr: vec![],
+                }),
+            }
+        }
+        let tools = expose(&servers, native.as_ref());
         let client = client_of(&config);
         (
             Agent {
@@ -135,6 +234,8 @@ impl Agent {
                 project,
                 context: String::new(),
                 servers,
+                native,
+                plugins,
                 tools,
                 client,
                 msgs: vec![],
@@ -157,7 +258,7 @@ impl Agent {
             self.project.display()
         ));
         if self.tools.is_empty() {
-            s.push_str("No tools are connected in this session (the folder is not a project any MCP server serves). You cannot read or change files: answer in text only, never write tool calls or tool markup. If the author asks for work on a project, tell them to open the project folder (the folder button in the sidebar) or to add an MCP server in Settings.\n");
+            s.push_str("No tools are connected in this session (the agent's own tools are off and no MCP server serves this folder). You cannot read or change files: answer in text only, never write tool calls or tool markup. If the author asks for work on a project, tell them to turn the agent's own tools on (\"native\": \"on\") or to add an MCP server in Settings.\n");
         }
         if self.config.mode() == "read" {
             s.push_str(
@@ -176,7 +277,28 @@ impl Agent {
                 self.context
             ));
         }
-        for srv in &self.servers {
+        if let Some(n) = &self.native {
+            s.push_str(&format!("\n{NATIVE_PROMPT}"));
+            if !n.tools().iter().any(|t| t.name == "bash") {
+                s.push_str(&format!("bash is not available here: {}.\n", n.note));
+            } else {
+                s.push_str(&format!("Temporary files go to $TMPDIR ({}): pictures written there can be opened with view.\n", n.scratch.display()));
+            }
+        }
+        for p in &self.plugins {
+            s.push_str(&format!(
+                "\n## Plugin \"{}\"\nIts tools are commands you run with bash: `{} <tool> <arguments>`, everything after the tool's name is the tool's (where its guide writes `{}`, it means this program; in the project folder the short form works when it is on PATH).\n\n{}\n",
+                p.name,
+                p.shell_prefix(),
+                std::path::Path::new(&p.prefix[0]).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(),
+                p.guide.trim()
+            ));
+        }
+        if self.native.is_some() && self.project.join(crate::plugins::MANIFEST).exists() {
+            s.push_str(PLUGIN_DEV_PROMPT);
+            s.push_str(include_str!("../PLUGINS.md"));
+        }
+        for srv in self.servers.iter().filter(|s| !s.panels_only) {
             if !srv.instructions.is_empty() {
                 s.push_str(&format!(
                     "\n## Tools of \"{}\"\n{}\n",
@@ -237,6 +359,7 @@ impl Agent {
             .push(user_message(text, images, self.config.vision));
         let tool_list = self.tool_list();
         let mut wrote: Vec<usize> = vec![];
+        let mut native_wrote = false;
         let result = (|| {
             for step in 0.. {
                 if step >= self.config.max_steps() {
@@ -306,11 +429,11 @@ impl Agent {
                 }
                 let mut pics = vec![];
                 for call in &calls {
-                    let (res, server) = self.run(call, emit, confirm);
-                    if let Some(i) = server
-                        && !wrote.contains(&i)
-                    {
-                        wrote.push(i);
+                    let (res, changed) = self.run(call, emit, confirm);
+                    match changed {
+                        Some(Changed::Server(i)) if !wrote.contains(&i) => wrote.push(i),
+                        Some(Changed::Native) => native_wrote = true,
+                        _ => {}
                     }
                     let mut text = res.text();
                     if res.is_error {
@@ -352,6 +475,11 @@ impl Agent {
         for i in wrote {
             self.checkpoint(i, emit);
         }
+        if native_wrote {
+            for i in 0..self.plugins.len() {
+                self.plugin_checkpoint(i, emit);
+            }
+        }
         result
     }
 
@@ -362,13 +490,13 @@ impl Agent {
             + u.completion_tokens as f64 * self.config.price_out / 1e6;
     }
 
-    /// Calls one tool under the permissions; says which server changed.
+    /// Calls one tool under the permissions; says what it may have changed.
     fn run(
         &self,
         call: &llm::ToolCall,
         emit: &dyn Fn(Event),
         confirm: &dyn Fn(&str, &str) -> bool,
-    ) -> (ToolResult, Option<usize>) {
+    ) -> (ToolResult, Option<Changed>) {
         let (name, args) = (&call.function.name, &call.function.arguments);
         let Some(t) = self.tools.iter().find(|t| &t.exposed == name) else {
             return (ToolResult::fail(format!("there is no tool {name:?}")), None);
@@ -388,19 +516,39 @@ impl Agent {
         });
         let mode = self.config.mode();
         let mut changed = None;
+        // a plugin's command that deletes or accepts waits for a yes, even
+        // in the sandbox
+        let plugin_asks = t.server.is_none()
+            && t.info.name == "bash"
+            && mode != "read"
+            && parsed["command"]
+                .as_str()
+                .is_some_and(|c| self.plugins.iter().any(|p| p.needs_yes(c).is_some()));
+        let asks = (t.info.kind == Kind::Destructive || plugin_asks) && mode != "auto";
         let res = if mode == "read" && t.info.kind != Kind::Read {
             ToolResult::fail(format!(
                 "read-only mode: {name} changes the project and is not allowed"
             ))
-        } else if t.info.kind == Kind::Destructive && mode != "auto" && !confirm(name, args) {
+        } else if asks && !confirm(name, args) {
             ToolResult::fail(format!(
                 "the author did not allow {name}; ask them or do something else"
             ))
         } else {
-            if t.info.kind != Kind::Read {
-                changed = Some(t.server);
+            match (t.server, &self.native) {
+                (Some(i), _) => {
+                    if t.info.kind != Kind::Read {
+                        changed = Some(Changed::Server(i));
+                    }
+                    self.servers[i].call_tool(&t.info.name, parsed, &self.cancel)
+                }
+                (None, Some(n)) => {
+                    if t.info.kind != Kind::Read {
+                        changed = Some(Changed::Native);
+                    }
+                    n.call(&t.info.name, &parsed, &self.cancel)
+                }
+                (None, None) => ToolResult::fail("the agent's own tools are off"),
             }
-            self.servers[t.server].call_tool(&t.info.name, parsed, &self.cancel)
         };
         emit(Event::ToolDone {
             id: call.id.clone(),
@@ -469,6 +617,36 @@ impl Agent {
     }
 }
 
+impl Agent {
+    /// Saves what bash and edit changed in a plugin's history (ViDE's
+    /// vide/autosave), with a message the model writes.
+    fn plugin_checkpoint(&self, i: usize, emit: &dyn Fn(Event)) {
+        let p = &self.plugins[i];
+        let Some(patch) = p.pending() else {
+            return;
+        };
+        let msg = summarize(&self.config, &patch).unwrap_or_else(|_| {
+            let files = patch
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim_start_matches("files: ");
+            format!("Save {}", shorten(files, 60))
+        });
+        let title = msg.lines().next().unwrap_or("").to_string();
+        emit(Event::Notice(match p.save(&msg) {
+            Ok(_) => format!("Saved to the history: {title}"),
+            Err(e) => format!("Not saved: {e}"),
+        }));
+    }
+}
+
+/// What a tool call may have changed.
+enum Changed {
+    Server(usize),
+    Native,
+}
+
 fn shorten(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
@@ -477,15 +655,28 @@ fn shorten(s: &str, n: usize) -> String {
     }
 }
 
-/// The model's names: plain, unless two servers share a tool name.
-fn expose(servers: &[Server]) -> Vec<Tool> {
+/// The model's names: plain, unless two servers share a tool name (or a
+/// server's tool is called like one of the agent's own).
+fn expose(servers: &[Arc<Server>], native: Option<&Native>) -> Vec<Tool> {
     let mut out = vec![];
+    let own: Vec<ToolInfo> = native.map(|n| n.tools()).unwrap_or_default();
+    for t in &own {
+        out.push(Tool {
+            exposed: t.name.clone(),
+            server: None,
+            info: t.clone(),
+        });
+    }
     for (i, s) in servers.iter().enumerate() {
+        if s.panels_only {
+            continue; // here for its panels
+        }
         for t in &s.tools {
-            let clash = servers
-                .iter()
-                .enumerate()
-                .any(|(j, o)| j != i && o.tools.iter().any(|x| x.name == t.name));
+            let clash = own.iter().any(|o| o.name == t.name)
+                || servers
+                    .iter()
+                    .enumerate()
+                    .any(|(j, o)| j != i && o.tools.iter().any(|x| x.name == t.name));
             let name = if clash {
                 format!("{}__{}", sanitize(&s.name), t.name)
             } else {
@@ -493,7 +684,7 @@ fn expose(servers: &[Server]) -> Vec<Tool> {
             };
             out.push(Tool {
                 exposed: sanitize(&name),
-                server: i,
+                server: Some(i),
                 info: t.clone(),
             });
         }
@@ -636,11 +827,14 @@ pub struct Session {
     cancel: Arc<AtomicBool>,
     confirms: Confirms,
     busy: Arc<AtomicBool>,
+    ui: Panels,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 pub type OnEvent = Arc<dyn Fn(Event) + Send + Sync>;
 type Confirms = Arc<Mutex<Vec<(u64, Sender<bool>)>>>;
+/// The connected servers and the panels each offers.
+type Panels = Arc<Mutex<Vec<(Arc<Server>, Vec<PanelInfo>)>>>;
 
 impl Session {
     pub fn start(config: Config, project: PathBuf, on_event: OnEvent) -> Session {
@@ -648,10 +842,12 @@ impl Session {
         let cancel = Arc::new(AtomicBool::new(false));
         let confirms: Confirms = Arc::default();
         let busy = Arc::new(AtomicBool::new(false));
+        let ui: Panels = Arc::default();
         let thread = {
-            let (cancel, confirms, busy) = (cancel.clone(), confirms.clone(), busy.clone());
+            let (cancel, confirms, busy, ui) =
+                (cancel.clone(), confirms.clone(), busy.clone(), ui.clone());
             std::thread::spawn(move || {
-                worker(rx, config, project, on_event, cancel, confirms, busy)
+                worker(rx, config, project, on_event, cancel, confirms, busy, ui)
             })
         };
         Session {
@@ -659,6 +855,7 @@ impl Session {
             cancel,
             confirms,
             busy,
+            ui,
             thread: Some(thread),
         }
     }
@@ -704,6 +901,49 @@ impl Session {
     pub fn busy(&self) -> bool {
         self.busy.load(Ordering::Relaxed)
     }
+
+    /// The panels of the connected plugins.
+    pub fn panels(&self) -> Vec<PanelInfo> {
+        self.ui
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(_, p)| p.clone())
+            .collect()
+    }
+
+    /// Sends a panel request (`videx/ui.render`, `videx/ui.event`) to a
+    /// plugin in a thread of its own; `done` gets the answer there. It waits
+    /// while the agent runs a tool of the same plugin.
+    pub fn ui_request(
+        &self,
+        server: &str,
+        method: &str,
+        params: Value,
+        done: impl FnOnce(Result<Value, String>) + Send + 'static,
+    ) {
+        let srv = self
+            .ui
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(s, _)| s.name == server)
+            .map(|(s, _)| s.clone());
+        let Some(srv) = srv else {
+            done(Err(format!("{server} is not connected")));
+            return;
+        };
+        let method = method.to_string();
+        std::thread::spawn(move || {
+            let never = Arc::new(AtomicBool::new(false));
+            done(srv.request(
+                &method,
+                params,
+                Some(std::time::Duration::from_secs(30)),
+                &never,
+            ));
+        });
+    }
 }
 
 impl Drop for Session {
@@ -716,6 +956,7 @@ impl Drop for Session {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker(
     rx: Receiver<Cmd>,
     config: Config,
@@ -724,12 +965,21 @@ fn worker(
     cancel: Arc<AtomicBool>,
     confirms: Confirms,
     busy: Arc<AtomicBool>,
+    ui: Panels,
 ) {
     let open = |config: Config, project: PathBuf| -> Agent {
         let (agent, mut status) = Agent::new(config, project, cancel.clone());
-        for (st, s) in status.iter_mut().zip(agent.servers.iter()) {
-            st.stderr = s.stderr_tail();
+        for s in &agent.servers {
+            if let Some(st) = status.iter_mut().find(|st| st.name == s.name) {
+                st.stderr.extend(s.stderr_tail());
+            }
         }
+        // the panels the plugins offer, for the window
+        *ui.lock().unwrap() = agent
+            .servers
+            .iter()
+            .map(|s| (s.clone(), crate::ui::panels_of(&s.name, &s.capabilities)))
+            .collect();
         on_event(Event::Ready {
             model: agent.config.model.clone(),
             servers: status,
@@ -770,6 +1020,7 @@ fn worker(
             Cmd::Context(t) => agent.context = t,
             Cmd::Reopen { config, project } => {
                 let usage = agent.usage;
+                ui.lock().unwrap().clear(); // the window lets go of the old servers
                 drop(agent);
                 agent = open(*config, project);
                 agent.usage = usage;
@@ -813,6 +1064,8 @@ mod tests {
             project: PathBuf::new(),
             context: String::new(),
             servers: vec![],
+            native: None,
+            plugins: vec![],
             tools: vec![],
             client: Client::default(),
             msgs: vec![Message::text("system", "s")],

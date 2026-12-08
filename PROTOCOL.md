@@ -1,6 +1,6 @@
 # The JSON-lines protocol
 
-`videx-agent -C <project> serve` reads commands on stdin and writes events on
+`videx -C <project> serve` reads commands on stdin and writes events on
 stdout, one JSON object per line. Every request runs to its `done` event; one
 request at a time.
 

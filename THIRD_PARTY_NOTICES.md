@@ -26,3 +26,13 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Libraries for files and sounds
+
+- Symphonia (https://github.com/pdeljanov/Symphonia), the decoders of WAV, MP3,
+  Ogg/Vorbis, FLAC, AAC/M4A and ALAC: Mozilla Public License 2.0, used as an
+  unmodified library. Its source is at the address above.
+- pulldown-cmark (markdown), flate2 (zlib for .vimg) and the image crate:
+  MIT or Apache-2.0.
+- The synthesizer of .vtune (src/vtune.rs) is a port of ViDE's vtsynth, from
+  the same author as videx.

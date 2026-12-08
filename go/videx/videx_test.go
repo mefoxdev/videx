@@ -1,4 +1,4 @@
-package videxagent
+package videx
 
 import (
 	"context"
@@ -8,16 +8,16 @@ import (
 	"time"
 )
 
-// TestAsk runs a real videx-agent against a project. It needs:
+// TestAsk runs a real videx against a project. It needs:
 //
-//	VIDEX_AGENT_BIN       the built videx-agent
+//	VIDEX_BIN       the built videx
 //	VIDEX_TEST_PROJECT    a ViDE project folder (with `videx` on PATH)
 //
 // and a model in the agent's settings (a stub server is fine).
 func TestAsk(t *testing.T) {
-	bin, dir := os.Getenv("VIDEX_AGENT_BIN"), os.Getenv("VIDEX_TEST_PROJECT")
+	bin, dir := os.Getenv("VIDEX_BIN"), os.Getenv("VIDEX_TEST_PROJECT")
 	if bin == "" || dir == "" {
-		t.Skip("set VIDEX_AGENT_BIN and VIDEX_TEST_PROJECT")
+		t.Skip("set VIDEX_BIN and VIDEX_TEST_PROJECT")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()

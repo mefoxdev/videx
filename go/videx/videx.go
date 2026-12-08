@@ -1,15 +1,15 @@
-// Package videxagent runs videx-agent from a Go program (ViDE Studio, a
-// bot, a tool): it starts `videx-agent -C <project> serve` and talks to it
+// Package videx runs videx from a Go program (ViDE Studio, a
+// bot, a tool): it starts `videx -C <project> serve` and talks to it
 // over the JSON-lines protocol (PROTOCOL.md). The agent is a separate
 // process: a crash in it never takes the host down, and the host needs no cgo.
 //
-//	a, err := videxagent.Start(ctx, videxagent.Options{Project: dir})
+//	a, err := videx.Start(ctx, videx.Options{Project: dir})
 //	...
-//	answer, err := a.Ask(ctx, "add a double jump to the hero", videxagent.Handlers{
+//	answer, err := a.Ask(ctx, "add a double jump to the hero", videx.Handlers{
 //		Text:    func(s string) { fmt.Print(s) },
 //		Confirm: func(tool, args string) bool { return askTheUser(tool, args) },
 //	})
-package videxagent
+package videx
 
 import (
 	"bufio"
@@ -61,7 +61,7 @@ type Server struct {
 
 // Options say how to start the agent.
 type Options struct {
-	// Binary is the videx-agent program ("videx-agent" from PATH if empty).
+	// Binary is the videx program ("videx" from PATH if empty).
 	Binary string
 	// Project is the folder the agent works in.
 	Project string
@@ -69,7 +69,7 @@ type Options struct {
 	Env []string
 }
 
-// Agent is a running videx-agent.
+// Agent is a running videx.
 type Agent struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
@@ -84,7 +84,7 @@ type Agent struct {
 func Start(ctx context.Context, o Options) (*Agent, error) {
 	bin := o.Binary
 	if bin == "" {
-		bin = "videx-agent"
+		bin = "videx"
 	}
 	cmd := exec.Command(bin, "-C", o.Project, "serve")
 	cmd.Env = append(cmd.Environ(), o.Env...)
@@ -104,11 +104,11 @@ func Start(ctx context.Context, o Options) (*Agent, error) {
 	select {
 	case e, ok := <-a.events:
 		if !ok {
-			return nil, fmt.Errorf("videx-agent stopped: %v", a.err)
+			return nil, fmt.Errorf("videx stopped: %v", a.err)
 		}
 		if e.Kind != "ready" {
 			a.Close()
-			return nil, fmt.Errorf("videx-agent: expected ready, got %s %s", e.Kind, e.Text)
+			return nil, fmt.Errorf("videx: expected ready, got %s %s", e.Kind, e.Text)
 		}
 		a.ready = e
 	case <-ctx.Done():
@@ -202,7 +202,7 @@ type Handlers struct {
 }
 
 // ErrStopped means the agent process ended.
-var ErrStopped = errors.New("videx-agent stopped")
+var ErrStopped = errors.New("videx stopped")
 
 // Ask runs one request to the end and returns the final answer. Cancelling
 // ctx stops the request.

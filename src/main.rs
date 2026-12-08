@@ -1,14 +1,26 @@
-//! videx-agent: an AI agent that works in a project through the tools of MCP
-//! servers (ViDE's `videx mcp` first of all). A native window (egui), the
-//! terminal, and a JSON-lines protocol for programs that embed it (a Go
-//! client is in go/videxagent).
+//! videx: an AI agent for game projects. Its own tools (bash, edit,
+//! view) work in any project; plugins (ViDE's `vide` first of all) are
+//! programs whose commands it runs through bash; MCP servers add more. A
+//! native window (egui), the terminal, and a JSON-lines protocol for programs
+//! that embed it (a Go client is in go/videx).
 
 mod agent;
 mod attach;
 mod config;
+mod files;
 mod gui;
 mod llm;
+mod markdown;
 mod mcp;
+mod media;
+mod native;
+mod plugin;
+mod plugins;
+mod ui;
+mod update;
+mod vimg;
+mod vtune;
+mod workspace;
 
 use agent::{Event, Session};
 use base64::Engine;
@@ -18,9 +30,9 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 
-const USAGE: &str = "videx-agent — an AI agent that works through MCP tools
+const USAGE: &str = "videx — an AI agent for game projects (ViDE, Godot, Phaser...)
 
-usage: videx-agent [-C project-folder] [command] [arguments]
+usage: videx [-C project-folder] [command] [arguments]
 
 The project is -C, or the current folder (a ViDE project: the folder with
 project.vide.json at it or above it).
@@ -30,13 +42,27 @@ project.vide.json at it or above it).
   ask \"request\"             one request, then exit
   setup [deepseek|qwen|qwen-us|qwen-cn [model]]
                             choose the AI service, model and key
+  servers                   the toolsets: the agent's own, plugins, MCP servers
   servers                   the MCP servers and their tools
+  update [--check]          install a newer videx from Downloads
+                            (videx-<version>-….AppImage) or the site
+  plugins                   the plugins (built in, installed, this folder's)
+  plugin install <folder>   install a plugin from its folder (built first)
+  plugin remove <id>        remove an installed plugin
+  plugin enable|disable <id>
+  plugin new <id>           make a new plugin (Go) in ./<id>: open that
+                            folder in videx and ask the agent to build it
   serve                     the JSON-lines protocol on stdin/stdout, for
                             programs that embed the agent (see PROTOCOL.md)
   config                    where the settings are
 
-The tools come from MCP servers (settings: \"servers\"). Without settings,
-a ViDE project gets ViDE's tools from `videx -C <project> mcp`.
+Two toolsets: the agent's own (bash, edit, view: any project; bash runs in
+a bubblewrap sandbox when it is installed), and plugins, programs whose
+commands the model runs through bash: a ViDE project gets the vide plugin
+(`vide <tool> key=value`). MCP servers (settings: \"servers\") add more.
+
+Plugins with panels (plugin.json, PLUGINS.md) add tools and panels too:
+ViDE comes from the vide-dev plugin: videx plugin install <ViDe2D folder>.
 ";
 
 fn main() {
@@ -85,11 +111,15 @@ fn main() {
         "setup" => setup(cfg, &args),
         "servers" => servers(cfg, project),
         "serve" => serve(cfg, project),
+        "plugins" => list_plugins(&cfg, &project),
+        "update" => update_cmd(&cfg, &args),
+        "plugin" => plugin_cmd(cfg, &args),
+        "workspace-mcp" => workspace::serve(&dir.clone().unwrap_or_else(|| PathBuf::from("."))),
         "config" => {
             println!("{}", config::config_path().display());
             Ok(())
         }
-        _ => Err(format!("unknown command {cmd:?}; see videx-agent help")),
+        _ => Err(format!("unknown command {cmd:?}; see videx help")),
     };
     if let Err(e) = r {
         die(&e);
@@ -97,7 +127,7 @@ fn main() {
 }
 
 fn die(e: &str) -> ! {
-    eprintln!("videx-agent: {e}");
+    eprintln!("videx: {e}");
     std::process::exit(1)
 }
 
@@ -120,7 +150,7 @@ fn cut(s: &str, n: usize) -> String {
 /// Talks with the agent: one request, or a conversation in the terminal.
 fn chat(cfg: Config, project: PathBuf, once: Option<String>) -> Result<(), String> {
     if !cfg.ready() {
-        return Err("the AI is not set up: run \"videx-agent setup\" (or set VIDEX_AI_BASE_URL and VIDEX_AI_MODEL)".into());
+        return Err("the AI is not set up: run \"videx setup\" (or set VIDEX_AI_BASE_URL and VIDEX_AI_MODEL)".into());
     }
     let model = cfg.model.clone();
     let (tx, rx) = mpsc::channel::<Event>();
@@ -223,7 +253,7 @@ fn chat(cfg: Config, project: PathBuf, once: Option<String>) -> Result<(), Strin
             continue;
         }
         if let Err(e) = turn(line) {
-            eprintln!("videx-agent: {e}");
+            eprintln!("videx: {e}");
         }
     }
 }
@@ -315,15 +345,184 @@ fn setup(mut c: Config, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn update_cmd(cfg: &Config, args: &[String]) -> Result<(), String> {
+    println!("videx {}", update::current());
+    let Some(u) = update::check(&cfg.update_url)? else {
+        println!("No newer version (in Downloads or on the site).");
+        return Ok(());
+    };
+    println!("Version {} from {}", u.version, u.from());
+    if !u.notes.is_empty() {
+        println!("{}", u.notes);
+    }
+    if args.first().map(String::as_str) == Some("--check") {
+        return Ok(());
+    }
+    let target = update::target()?;
+    if !prompt(&format!("Replace {}? (y/N) ", target.display()))
+        .to_lowercase()
+        .starts_with('y')
+    {
+        return Ok(());
+    }
+    update::install(&u, &target)?;
+    println!(
+        "Updated to {}; the old one is {}.old",
+        u.version,
+        target.display()
+    );
+    Ok(())
+}
+
+fn list_plugins(cfg: &Config, project: &std::path::Path) -> Result<(), String> {
+    let (list, errors) = plugins::discover(project);
+    for p in &list {
+        let m = &p.manifest;
+        let origin = match p.origin {
+            plugins::Origin::Builtin => "built in",
+            plugins::Origin::Installed => "installed",
+            plugins::Origin::Dev => "this folder",
+        };
+        let state = if cfg.plugin_enabled(&m.id) {
+            ""
+        } else {
+            ", off"
+        };
+        println!(
+            "{:<16} {:<8} ({origin}{state}) {}",
+            m.id,
+            m.version,
+            m.description.lines().next().unwrap_or("")
+        );
+        if !m.permissions.is_empty() {
+            println!("{:<16} permissions: {}", "", m.permissions.join(", "));
+        }
+    }
+    for e in errors {
+        eprintln!("broken: {e}");
+    }
+    println!(
+        "\nInstalled plugins live in {}",
+        plugins::plugins_dir().display()
+    );
+    Ok(())
+}
+
+fn plugin_cmd(mut cfg: Config, args: &[String]) -> Result<(), String> {
+    let usage = "usage: videx plugin install <folder> | remove <id> | enable <id> | disable <id> | new <id>";
+    let (Some(op), Some(arg)) = (args.first(), args.get(1)) else {
+        return Err(usage.into());
+    };
+    match op.as_str() {
+        "install" => {
+            let src = PathBuf::from(arg);
+            let m = plugins::read_manifest(&src)?;
+            println!("{} {} — {}", m.id, m.version, m.description);
+            println!(
+                "It runs as a program with your rights. It asks for: {}",
+                if m.permissions.is_empty() {
+                    "nothing".to_string()
+                } else {
+                    m.permissions.join(", ")
+                }
+            );
+            if !m.build.is_empty() {
+                println!("It is built with: {}", m.build.join(" "));
+            }
+            if !prompt("Install? (y/N) ").to_lowercase().starts_with('y') {
+                return Ok(());
+            }
+            let p = plugins::install(&src)?;
+            println!("Installed in {}", p.dir.unwrap().display());
+            Ok(())
+        }
+        "remove" => {
+            plugins::remove(arg)?;
+            println!("Removed {arg}");
+            Ok(())
+        }
+        "enable" | "disable" => {
+            cfg.disabled_plugins.retain(|d| d != arg);
+            if op == "disable" {
+                cfg.disabled_plugins.push(arg.clone());
+            }
+            Config::set_field("disabled_plugins", json!(cfg.disabled_plugins))?;
+            println!("{arg}: {}", if op == "disable" { "off" } else { "on" });
+            Ok(())
+        }
+        "new" => {
+            let root =
+                plugins::scaffold(&std::env::current_dir().map_err(|e| e.to_string())?, arg)?;
+            println!(
+                "Made {}.\nOpen it: videx -C {} — then ask the agent what the plugin should do.",
+                root.display(),
+                root.display()
+            );
+            Ok(())
+        }
+        _ => Err(usage.into()),
+    }
+}
+
 fn servers(cfg: Config, project: PathBuf) -> Result<(), String> {
-    for sc in cfg.servers() {
-        if !sc.applies_to(&project) {
+    if cfg.native_on() {
+        let n = native::Native::new(&cfg, &project);
+        println!("videx (the agent's own tools): {}", n.note);
+        for t in n.tools() {
+            println!(
+                "  {:<18} {}",
+                t.name,
+                t.description.split(". ").next().unwrap_or("")
+            );
+        }
+    } else {
+        println!("videx (the agent's own tools): off");
+    }
+    for pc in plugins::collect(&cfg, &project).toolsets {
+        if !pc.applies_to(&project) {
+            println!("{} plugin (off here)", pc.name);
+            continue;
+        }
+        match plugin::Plugin::load(&pc, &project) {
+            Ok(p) => {
+                println!(
+                    "{} plugin: {} tools, run as `{} <tool> ...`",
+                    p.name,
+                    p.tools.len(),
+                    p.shell_prefix()
+                );
+                for (name, kind, desc) in &p.tools {
+                    println!("  {name:<18} {kind:<11} {desc}");
+                }
+            }
+            Err(e) => println!("{} plugin: {e}", pc.name),
+        }
+    }
+    let (list, errors) = plugins::servers(&cfg, &project);
+    for e in errors {
+        println!("{e}");
+    }
+    for sc in list {
+        if !sc.applies_to(&project) && sc.plugin_dir.is_empty() {
             println!("{} (off here)", sc.name);
             continue;
         }
         match mcp::Server::connect(&sc, &project) {
             Ok(s) => {
+                let panels = ui::panels_of(&s.name, &s.capabilities);
+                let titles: Vec<_> = panels.iter().map(|p| p.title.as_str()).collect();
+                if s.panels_only {
+                    println!(
+                        "{}: panels {} (its tools are not the agent's)",
+                        s.name,
+                        titles.join(", ")
+                    );
+                    continue;
+                }
                 println!("{}: {} tools", s.name, s.tools.len());
+                if !titles.is_empty() {
+                    println!("  panels: {}", titles.join(", "));
+                }
                 for t in &s.tools {
                     let kind = match t.kind {
                         mcp::Kind::Read => "read",

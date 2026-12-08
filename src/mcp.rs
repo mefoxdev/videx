@@ -1,5 +1,5 @@
 //! A Model Context Protocol client: the agent's tools come from MCP servers,
-//! started as programs over stdio (like ViDE's `videx mcp`) or reached over
+//! started as programs over stdio (like ViDE's `vide mcp`) or reached over
 //! HTTP (like ViDE Studio's server). Newline-delimited JSON-RPC 2.0.
 
 use crate::config::ServerConfig;
@@ -99,6 +99,10 @@ enum Transport {
 pub struct Server {
     pub name: String,
     pub instructions: String,
+    /// What the server said it can do (plugins put their panels here).
+    pub capabilities: Value,
+    /// Its tools are not the agent's: it is here for its panels.
+    pub panels_only: bool,
     pub tools: Vec<ToolInfo>,
     /// Text of the resources read at the start (config `preload`).
     pub preloaded: Vec<(String, String)>,
@@ -202,6 +206,8 @@ impl Server {
         let mut s = Server {
             name: cfg.name.clone(),
             instructions: String::new(),
+            capabilities: Value::Null,
+            panels_only: cfg.panels_only,
             tools: vec![],
             preloaded: vec![],
             transport,
@@ -216,16 +222,22 @@ impl Server {
                 json!({
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {},
-                    "clientInfo": {"name": "videx-agent", "version": env!("CARGO_PKG_VERSION")}
+                    "clientInfo": {"name": "videx", "version": env!("CARGO_PKG_VERSION")}
                 }),
                 Some(Duration::from_secs(30)),
                 &never,
             )
             .map_err(|e| s.explain(e))?;
         s.instructions = init["instructions"].as_str().unwrap_or("").to_string();
+        s.capabilities = init["capabilities"].clone();
         s.notify("notifications/initialized", json!({}))?;
+        // a plugin may give only panels, no tools
+        let has_tools = s.capabilities.get("tools").is_some() || s.capabilities.is_null();
         let mut cursor: Option<String> = None;
         loop {
+            if !has_tools {
+                break;
+            }
             let params = match &cursor {
                 Some(c) => json!({"cursor": c}),
                 None => json!({}),
@@ -398,7 +410,7 @@ impl Server {
         let reply = if method == "ping" {
             json!({"jsonrpc": "2.0", "id": id, "result": {}})
         } else {
-            json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "not supported by videx-agent"}})
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "not supported by videx"}})
         };
         let _ = self.send_line(&reply);
     }

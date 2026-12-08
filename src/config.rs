@@ -53,6 +53,13 @@ pub struct Config {
     /// Extra fields of every request body (service switches).
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub extra: Map<String, Value>,
+    /// Where to ask for updates (latest.json); "" the default
+    /// (vide.mefox.dev), "off" only the Downloads folder.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub update_url: String,
+    /// The window's scale (Ctrl+= / Ctrl+-); 0 is the default, 0.8.
+    #[serde(skip_serializing_if = "no_zoom")]
+    pub zoom: f32,
     /// The window's look: "system" (default), "light" or "dark".
     #[serde(skip_serializing_if = "String::is_empty")]
     pub theme: String,
@@ -64,10 +71,41 @@ pub struct Config {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub last_project: String,
 
-    /// Where the tools come from. Missing: the default list (ViDE's `videx mcp`
-    /// when the folder is a ViDE project).
+    /// More tools from MCP servers. Missing: the default list (ViDE's MCP
+    /// servers, both off: the ViDE tools come from the vide plugin).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub servers: Option<Vec<ServerConfig>>,
+    /// Plugins turned off (by id); every other plugin found is on.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disabled_plugins: Vec<String>,
+
+    /// The agent's own tools, for any project (ViDE, Godot, Phaser...):
+    /// bash, edit, view. "on" (default) or "off".
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub native: String,
+    /// Where bash runs: "auto" (default: in bubblewrap when it is installed
+    /// and works), "bwrap" (only there: without it bash is off), "off" (on
+    /// the computer itself; every command then waits for the person's yes
+    /// in the "ask" mode).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub sandbox: String,
+    /// The sandbox reaches the network (npm, go get). Default: yes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_network: Option<bool>,
+    /// Folders the sandbox may write besides the project (build caches).
+    /// Missing: ~/.cache, ~/go, ~/.npm, ~/.cargo/registry,
+    /// ~/.local/share/godot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_write: Option<Vec<String>>,
+    /// Folders and files the sandbox does not see at all (keys, mail,
+    /// browsers, settings). Missing: the list in default_hidden().
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_hide: Option<Vec<String>>,
+
+    /// Toolsets that come as programs the agent runs through bash. Missing:
+    /// the vide-dev plugin (ViDE's `vide`) in ViDE projects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugins: Option<Vec<PluginConfig>>,
 
     #[serde(skip)]
     pub key_from_env: bool,
@@ -118,38 +156,32 @@ pub struct ServerConfig {
     /// Resources read once and put into the system prompt (like vide://guide).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub preload: Vec<String>,
+    /// The folder of the plugin this server comes from ({plugin}).
+    #[serde(skip)]
+    pub plugin_dir: String,
+    /// Only the window's panels come from this server; its tools are not the
+    /// agent's (they reach it another way, like ViDE's through bash).
+    #[serde(skip)]
+    pub panels_only: bool,
 }
 
 impl ServerConfig {
-    /// The ViDE tools: the Go `videx mcp` in the project.
-    pub fn vide() -> ServerConfig {
-        ServerConfig {
-            name: "vide".into(),
-            enabled: true,
-            command: "videx".into(),
-            args: vec!["-C".into(), "{project}".into(), "mcp".into()],
-            when_file: "project.vide.json".into(),
-            preload: vec!["vide://guide".into()],
-            ..Default::default()
-        }
-    }
-
-    /// The ViDE Studio's MCP (with its window tools), when the studio serves it.
-    pub fn vide_studio() -> ServerConfig {
-        ServerConfig {
-            name: "vide-studio".into(),
-            enabled: false,
-            url: "http://127.0.0.1:7802/mcp".into(),
-            token_file: "{config}/vide/mcp-token".into(),
-            preload: vec!["vide://guide".into()],
-            ..Default::default()
-        }
+    /// Older settings ran ViDE's Go `videx`; that name is videx itself now
+    /// (ViDE is the vide-dev plugin).
+    pub fn is_legacy_vide(&self) -> bool {
+        self.command == "videx"
     }
 
     pub fn expand(&self, s: &str, project: &Path) -> String {
         let cfg = dirs::config_dir().unwrap_or_default();
         let mut out = s.replace("{project}", &project.to_string_lossy());
         out = out.replace("{config}", &cfg.to_string_lossy());
+        out = out.replace("{plugin}", &self.plugin_dir);
+        if out.contains("{self}")
+            && let Ok(exe) = std::env::current_exe()
+        {
+            out = out.replace("{self}", &exe.to_string_lossy());
+        }
         if let Some(rest) = out.strip_prefix("~/")
             && let Some(h) = dirs::home_dir()
         {
@@ -164,7 +196,113 @@ impl ServerConfig {
 }
 
 pub fn default_servers() -> Vec<ServerConfig> {
-    vec![ServerConfig::vide(), ServerConfig::vide_studio()]
+    vec![] // ViDE's tools and panels come from the vide-dev plugin
+}
+
+/// A plugin: a program whose commands are the tools of a kind of project,
+/// run by the agent through bash. The agent reads its guide at the start
+/// (`command args.. guide..`) and its list of tools (`.. tools`, lines of
+/// "name kind description"); with `history`, it saves what a request changed
+/// through `.. history_pending` and `.. save_checkpoint`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PluginConfig {
+    pub name: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// The program, as bash finds it (on PATH) or a full path.
+    pub command: String,
+    /// What goes before every command ({project} is the project folder).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Use the plugin only when this file is in the project folder.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub when_file: String,
+    /// The command that prints the guide for the model.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub guide: Vec<String>,
+    /// The command that lists the tools ("name kind description" a line).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    /// More words that make a command of this plugin wait for the person's
+    /// yes in the "ask" mode (its destructive tools always do).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub confirm: Vec<String>,
+    /// The plugin keeps a history of saves (ViDE's vide/autosave).
+    pub history: bool,
+    /// The folder of the plugin package this toolset comes from ({plugin}).
+    #[serde(skip)]
+    pub plugin_dir: String,
+}
+
+impl PluginConfig {
+    /// ViDE's toolset as older settings listed it: now the vide-dev plugin's.
+    pub fn is_legacy_vide(&self) -> bool {
+        self.command == "videx"
+    }
+
+    pub fn applies_to(&self, project: &Path) -> bool {
+        self.enabled && (self.when_file.is_empty() || project.join(&self.when_file).exists())
+    }
+
+    /// The command line a model writes for `words`: "videx -C '/games/x' guide".
+    pub fn expand(&self, project: &Path) -> Vec<String> {
+        let as_server = ServerConfig {
+            plugin_dir: self.plugin_dir.clone(),
+            ..Default::default()
+        };
+        std::iter::once(as_server.expand(&self.command, project))
+            .chain(self.args.iter().map(|a| as_server.expand(a, project)))
+            .collect()
+    }
+}
+
+/// Toolsets of the settings themselves; ViDE's comes from the vide-dev plugin
+/// (plugins.rs).
+pub fn default_plugins() -> Vec<PluginConfig> {
+    vec![]
+}
+
+/// What the sandbox never shows: keys, passwords, mail, browsers, settings.
+pub fn default_hidden() -> Vec<String> {
+    [
+        "~/.ssh",
+        "~/.gnupg",
+        "~/.config",
+        "~/.mozilla",
+        "~/.thunderbird",
+        "~/thunderbird",
+        "~/.password-store",
+        "~/.local/share/keyrings",
+        "~/.aws",
+        "~/.docker",
+        "~/.kube",
+        "~/.netrc",
+        "~/.git-credentials",
+        "~/.npmrc",
+        "~/.cargo/credentials",
+        "~/.cargo/credentials.toml",
+        "~/.bash_history",
+        "~/.zsh_history",
+        "~/.pki",
+        "~/.var",
+        "~/.dsh",
+        "~/.opencode",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+pub fn default_writable() -> Vec<String> {
+    [
+        "~/.cache",
+        "~/go",
+        "~/.npm",
+        "~/.cargo/registry",
+        "~/.local/share/godot",
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 /// A ready way in to an AI service. Prices are dollars per million tokens at
@@ -452,6 +590,26 @@ impl Config {
     pub fn servers(&self) -> Vec<ServerConfig> {
         self.servers.clone().unwrap_or_else(default_servers)
     }
+
+    pub fn plugin_enabled(&self, id: &str) -> bool {
+        !self.disabled_plugins.iter().any(|d| d == id)
+    }
+
+    pub fn plugins(&self) -> Vec<PluginConfig> {
+        self.plugins.clone().unwrap_or_else(default_plugins)
+    }
+
+    pub fn native_on(&self) -> bool {
+        self.native != "off"
+    }
+
+    pub fn sandbox(&self) -> &str {
+        if self.sandbox.is_empty() {
+            "auto"
+        } else {
+            &self.sandbox
+        }
+    }
 }
 
 fn or(v: u32, d: u32) -> u32 {
@@ -499,7 +657,16 @@ mod tests {
         assert_eq!(c.max_steps(), 40);
         assert_eq!(c.budget_money, 2.0);
         assert!(c.servers.is_none());
-        assert_eq!(c.servers()[0].name, "vide");
+        assert!(
+            c.servers().is_empty(),
+            "ViDE comes from the vide-dev plugin"
+        );
+        assert!(
+            c.plugins().is_empty(),
+            "ViDE's toolset is the vide-dev plugin's"
+        );
+        assert!(c.native_on());
+        assert_eq!(c.sandbox(), "auto");
     }
 
     #[test]
@@ -524,10 +691,37 @@ mod tests {
 
     #[test]
     fn expands_placeholders() {
-        let s = ServerConfig::vide();
+        let s = ServerConfig {
+            name: "x".into(),
+            enabled: true,
+            command: "{plugin}/bin".into(),
+            args: vec!["-C".into(), "{project}".into(), "mcp".into()],
+            when_file: "project.vide.json".into(),
+            plugin_dir: "/plugins/x".into(),
+            ..Default::default()
+        };
         let p = Path::new("/games/forest");
         let args: Vec<_> = s.args.iter().map(|a| s.expand(a, p)).collect();
         assert_eq!(args, ["-C", "/games/forest", "mcp"]);
+        assert_eq!(s.expand(&s.command, p), "/plugins/x/bin");
         assert!(!s.applies_to(p));
+    }
+}
+
+fn no_zoom(z: &f32) -> bool {
+    *z == 0.0
+}
+
+/// The window's scale when none is saved.
+pub const DEFAULT_ZOOM: f32 = 0.8;
+
+impl Config {
+    /// The scale to start the window with.
+    pub fn zoom(&self) -> f32 {
+        if self.zoom > 0.0 {
+            self.zoom.clamp(0.2, 5.0)
+        } else {
+            DEFAULT_ZOOM
+        }
     }
 }

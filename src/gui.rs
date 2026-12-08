@@ -8,10 +8,14 @@
 use crate::agent::{Event, ServerStatus, Session, Usage};
 use crate::attach::{self, Attachment, Kind};
 use crate::config::{self, Config, ServerConfig};
+use crate::plugins::{self, Origin, Plugin};
+use crate::ui::{self as panel, PanelInfo};
+use crate::update;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Pos2,
     Rect, Response, RichText, Sense, Shadow, Stroke, StrokeKind, Vec2, vec2,
 };
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,7 +26,7 @@ pub fn run(cfg: Config, project: PathBuf) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("videx")
-            .with_app_id("videx-agent")
+            .with_app_id("videx")
             .with_inner_size([1180.0, 780.0])
             .with_min_inner_size([560.0, 420.0])
             .with_drag_and_drop(true),
@@ -40,30 +44,30 @@ pub fn run(cfg: Config, project: PathBuf) -> Result<(), String> {
 // Palette: the Harness design tokens (ui-theme/styles/design-platform.css).
 
 #[derive(Clone, Copy)]
-struct Pal {
-    dark: bool,
-    base: Color32,
-    sidebar: Color32,
-    nav_active: Color32,
-    card: Color32,
-    input: Color32,
-    bubble: Color32,
-    code: Color32,
-    text: Color32,
-    text2: Color32,
-    text3: Color32,
-    caption: Color32,
-    border: Color32,
-    border_strong: Color32,
-    hover: Color32,
-    accent: Color32,
-    success: Color32,
-    error: Color32,
-    warn: Color32,
-    warn_border: Color32,
-    warn_fill: Color32,
-    primary_fill: Color32,
-    primary_text: Color32,
+pub(crate) struct Pal {
+    pub(crate) dark: bool,
+    pub(crate) base: Color32,
+    pub(crate) sidebar: Color32,
+    pub(crate) nav_active: Color32,
+    pub(crate) card: Color32,
+    pub(crate) input: Color32,
+    pub(crate) bubble: Color32,
+    pub(crate) code: Color32,
+    pub(crate) text: Color32,
+    pub(crate) text2: Color32,
+    pub(crate) text3: Color32,
+    pub(crate) caption: Color32,
+    pub(crate) border: Color32,
+    pub(crate) border_strong: Color32,
+    pub(crate) hover: Color32,
+    pub(crate) accent: Color32,
+    pub(crate) success: Color32,
+    pub(crate) error: Color32,
+    pub(crate) warn: Color32,
+    pub(crate) warn_border: Color32,
+    pub(crate) warn_fill: Color32,
+    pub(crate) primary_fill: Color32,
+    pub(crate) primary_text: Color32,
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
@@ -126,7 +130,7 @@ const DARK: Pal = Pal {
     primary_text: rgb(15, 17, 21),
 };
 
-fn pal(ctx: &egui::Context) -> Pal {
+pub(crate) fn pal(ctx: &egui::Context) -> Pal {
     if ctx.theme() == egui::Theme::Dark {
         DARK
     } else {
@@ -138,7 +142,7 @@ const COLUMN: f32 = 748.0; // the conversation's width
 const BODY: f32 = 14.0;
 const SECONDARY: f32 = 13.0;
 
-fn medium(size: f32) -> FontId {
+pub(crate) fn medium(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("medium".into()))
 }
 
@@ -248,7 +252,7 @@ fn visuals(p: Pal) -> egui::Visuals {
 // Line icons drawn with the painter (the Harness uses an SVG sprite).
 
 #[derive(Clone, Copy, PartialEq)]
-enum Icon {
+pub(crate) enum Icon {
     Plus,
     ArrowUp,
     Stop,
@@ -269,7 +273,7 @@ enum Icon {
     Lines,
 }
 
-fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
+pub(crate) fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
     let c = rect.center();
     let s = rect.width().min(rect.height()) / 16.0; // drawn on a 16-unit grid
     let p = |x: f32, y: f32| Pos2::new(c.x + (x - 8.0) * s, c.y + (y - 8.0) * s);
@@ -535,7 +539,7 @@ fn pill(ui: &mut egui::Ui, icon: Option<Icon>, label: &str) -> Response {
 }
 
 /// A solid (primary) or outlined (secondary) button, Harness style.
-fn button(ui: &mut egui::Ui, label: &str, primary: bool, enabled: bool) -> Response {
+pub(crate) fn button(ui: &mut egui::Ui, label: &str, primary: bool, enabled: bool) -> Response {
     let p = pal(ui.ctx());
     let font = medium(BODY);
     let (fg, fill, stroke) = if primary {
@@ -644,6 +648,7 @@ impl Turn {
 #[derive(PartialEq, Clone, Copy)]
 enum Section {
     Models,
+    Plugins,
     Servers,
     General,
 }
@@ -673,6 +678,46 @@ struct App {
     focus_input: bool,
 
     settings: Option<Settings>,
+
+    /// The plugins' panels, the open one and what it shows.
+    panels: Vec<PanelInfo>,
+    open_panel: Option<PanelInfo>,
+    view: panel::View,
+    panel_tx: Sender<(PanelInfo, Result<Value, String>)>,
+    panel_rx: Receiver<(PanelInfo, Result<Value, String>)>,
+    panel_loading: bool,
+    /// One request at a time per panel; the next ones wait here (a newer
+    /// render replaces a waiting one). The time the current one started.
+    panel_queue: std::collections::VecDeque<(String, Value)>,
+    panel_since: Option<std::time::Instant>,
+    panel_notice: Option<(bool, String)>,
+    /// The first panel opens by itself once, when the project has one.
+    panel_auto: bool,
+    /// The plugin panel shown last, for the Plugins button.
+    last_panel: Option<PanelInfo>,
+
+    /// A newer videx (Downloads or the site) and what is being done with it.
+    upd: Option<update::Update>,
+    upd_state: UpdState,
+    upd_rx: Receiver<UpdMsg>,
+    upd_tx: Sender<UpdMsg>,
+    upd_checked: std::time::Instant,
+
+    /// The project's files and the tabs open beside the chat.
+    files: crate::files::Files,
+}
+
+enum UpdState {
+    Idle,
+    Installing,
+    /// Installed in place of this program: restart to use it.
+    Done(PathBuf),
+    Failed(String),
+}
+
+enum UpdMsg {
+    Found(Option<update::Update>),
+    Installed(Result<PathBuf, String>),
 }
 
 struct Settings {
@@ -681,6 +726,22 @@ struct Settings {
     servers: Vec<ServerDraft>,
     test: Option<Receiver<Result<(), String>>>,
     test_result: String,
+    plugins: PluginsDraft,
+}
+
+#[derive(Default)]
+struct PluginsDraft {
+    list: Vec<Plugin>,
+    errors: Vec<String>,
+    /// A folder picked for installing, with its manifest, waiting for a yes.
+    pending: Option<(PathBuf, plugins::Manifest)>,
+    working: Option<Receiver<Result<String, String>>>,
+    message: Option<(bool, String)>,
+    new_id: String,
+    /// A new plugin was made here: open it once the settings close.
+    open: Option<PathBuf>,
+    /// The plugin list changed on disk: reconnect on Apply.
+    changed: bool,
 }
 
 struct ServerDraft {
@@ -720,7 +781,10 @@ impl App {
             s.text_styles.insert(egui::TextStyle::Heading, medium(20.0));
         });
         apply_theme(&cc.egui_ctx, &cfg.theme);
+        cc.egui_ctx.set_zoom_factor(cfg.zoom());
         let (tx, rx) = channel();
+        let (panel_tx, panel_rx) = channel();
+        let (upd_tx, upd_rx) = channel();
         let mut app = App {
             cfg,
             project,
@@ -744,7 +808,25 @@ impl App {
             sidebar: true,
             focus_input: true,
             settings: None,
+            panels: vec![],
+            open_panel: None,
+            view: panel::View::default(),
+            panel_tx,
+            panel_rx,
+            panel_loading: false,
+            panel_queue: Default::default(),
+            panel_since: None,
+            panel_notice: None,
+            panel_auto: true,
+            last_panel: None,
+            upd: None,
+            upd_state: UpdState::Idle,
+            upd_rx,
+            upd_tx,
+            upd_checked: std::time::Instant::now(),
+            files: crate::files::Files::new(PathBuf::new()),
         };
+        app.check_update(true);
         app.start();
         app
     }
@@ -752,6 +834,7 @@ impl App {
     fn start(&mut self) {
         self.connecting = true;
         self.remember_project();
+        self.files.set_root(self.project.clone());
         if let Some(s) = &self.session {
             s.reopen(self.cfg.clone(), self.project.clone());
             return;
@@ -783,6 +866,21 @@ impl App {
                         }
                     }
                     self.servers = servers;
+                    self.panels = self
+                        .session
+                        .as_ref()
+                        .map(|s| s.panels())
+                        .unwrap_or_default();
+                    match self.open_panel.clone() {
+                        Some(op) if op.server.is_empty() => {}
+                        Some(op) if self.panels.contains(&op) => self.render_panel(),
+                        Some(_) => self.close_panel(),
+                        None if self.panel_auto && !self.panels.is_empty() => {
+                            self.open(self.panels[0].clone())
+                        }
+                        None => {}
+                    }
+                    self.panel_auto = false;
                 }
                 Event::Text(t) => {
                     if let Some(turn) = self.turn() {
@@ -854,12 +952,326 @@ impl App {
                 Event::Done { error, .. } => {
                     self.running = false;
                     self.focus_input = true;
+                    // what the agent changed shows in the open panel
+                    if self.open_panel.is_some() {
+                        self.render_panel();
+                    }
                     if let Some(turn) = self.turns.last_mut() {
                         turn.took = Some(turn.start.elapsed());
                         turn.error = error;
                     }
                 }
             }
+        }
+    }
+
+    /// Looks for a newer videx in a thread: Downloads, and the site when
+    /// `site` (at start; Downloads again every minute).
+    fn check_update(&mut self, site: bool) {
+        self.upd_checked = std::time::Instant::now();
+        let url = if site {
+            self.cfg.update_url.clone()
+        } else {
+            "off".into()
+        };
+        let (tx, ctx) = (self.upd_tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let found = update::check(&url).ok().flatten();
+            let _ = tx.send(UpdMsg::Found(found));
+            ctx.request_repaint();
+        });
+    }
+
+    fn pump_update(&mut self) {
+        while let Ok(m) = self.upd_rx.try_recv() {
+            match m {
+                UpdMsg::Found(u) => {
+                    // a newer find wins; a site answer is not lost to a later
+                    // Downloads look, but a file that is gone is forgotten
+                    let file = matches!(
+                        self.upd.as_ref().map(|x| &x.source),
+                        Some(update::Source::File(_))
+                    );
+                    let idle = matches!(self.upd_state, UpdState::Idle | UpdState::Failed(_));
+                    if (u.is_some() || file) && idle {
+                        self.upd = u;
+                    }
+                }
+                UpdMsg::Installed(Ok(t)) => self.upd_state = UpdState::Done(t),
+                UpdMsg::Installed(Err(e)) => self.upd_state = UpdState::Failed(e),
+            }
+        }
+        if matches!(self.upd_state, UpdState::Idle)
+            && self.upd_checked.elapsed() > std::time::Duration::from_secs(60)
+        {
+            self.check_update(false);
+        }
+    }
+
+    /// The update button, at the bottom of the sidebar.
+    fn update_shown(&self) -> bool {
+        self.upd.is_some()
+    }
+
+    fn update_ui(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui.ctx());
+        let Some(u) = self.upd.clone() else {
+            return;
+        };
+        let state = std::mem::replace(&mut self.upd_state, UpdState::Idle);
+        let mut next = state;
+        card(ui, |ui| {
+            ui.vertical(|ui| match &next {
+                UpdState::Idle | UpdState::Failed(_) => {
+                    ui.label(
+                        RichText::new(format!("videx {} is ready", u.version)).font(medium(14.0)),
+                    );
+                    let from = match &u.source {
+                        update::Source::File(_) => "in Downloads",
+                        update::Source::Url { .. } => "on vide.mefox.dev",
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "you have {}, the new one is {from}",
+                            update::current()
+                        ))
+                        .size(12.0)
+                        .color(p.text3),
+                    )
+                    .on_hover_text(u.from());
+                    if let UpdState::Failed(e) = &next {
+                        ui.add(egui::Label::new(RichText::new(e).size(12.0).color(p.error)).wrap());
+                    }
+                    if button(ui, "Update", true, !self.running)
+                        .on_hover_text(
+                            "Puts the new version in place of this one (the old one stays as .old)",
+                        )
+                        .clicked()
+                    {
+                        let tx = self.upd_tx.clone();
+                        let ctx = self.ctx.clone();
+                        std::thread::spawn(move || {
+                            let r =
+                                update::target().and_then(|t| update::install(&u, &t).map(|_| t));
+                            let _ = tx.send(UpdMsg::Installed(r));
+                            ctx.request_repaint();
+                        });
+                        next = UpdState::Installing;
+                    }
+                }
+                UpdState::Installing => {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(14.0));
+                        ui.label(RichText::new(format!("Installing {}…", u.version)).size(13.0));
+                    });
+                }
+                UpdState::Done(t) => {
+                    ui.label(
+                        RichText::new(format!("videx {} is installed", u.version))
+                            .font(medium(14.0)),
+                    );
+                    if button(ui, "Restart", true, !self.running).clicked() {
+                        match update::restart(t) {
+                            Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                            Err(e) => next = UpdState::Failed(e),
+                        }
+                    }
+                }
+            });
+        });
+        self.upd_state = next;
+    }
+
+    fn open(&mut self, p: PanelInfo) {
+        self.view = panel::View::default();
+        self.panel_notice = None;
+        self.panel_queue.clear();
+        self.panel_loading = false;
+        self.panel_since = None;
+        self.last_panel = Some(p.clone());
+        self.open_panel = Some(p);
+        self.render_panel();
+    }
+
+    fn close_panel(&mut self) {
+        self.open_panel = None;
+        self.panel_queue.clear();
+        self.panel_loading = false;
+        self.panel_since = None;
+        self.view = panel::View::default();
+        self.panel_notice = None;
+        if let Some(s) = &self.session {
+            s.set_context(String::new());
+        }
+    }
+
+    fn panel_request(&mut self, method: &str, params: Value) {
+        if self.panel_loading {
+            // a render asked again while one waits is the same render
+            if method == panel::RENDER {
+                self.panel_queue.retain(|(m, _)| m != panel::RENDER);
+            }
+            self.panel_queue.push_back((method.to_string(), params));
+            return;
+        }
+        let (Some(p), Some(s)) = (self.open_panel.clone(), &self.session) else {
+            return;
+        };
+        self.panel_loading = true;
+        self.panel_since = Some(std::time::Instant::now());
+        let (tx, ctx) = (self.panel_tx.clone(), self.ctx.clone());
+        let who = p.clone();
+        s.ui_request(&p.server, method, params, move |r| {
+            let _ = tx.send((who, r));
+            ctx.request_repaint();
+        });
+    }
+
+    fn render_panel(&mut self) {
+        if let Some(p) = &self.open_panel
+            && !p.server.is_empty()
+        {
+            let params = json!({"panel": p.id});
+            self.panel_request(panel::RENDER, params);
+        }
+    }
+
+    fn pump_panel(&mut self) {
+        while let Ok((who, r)) = self.panel_rx.try_recv() {
+            if self.open_panel.as_ref() != Some(&who) {
+                continue; // an answer for a panel closed since
+            }
+            self.panel_loading = false;
+            self.panel_since = None;
+            match r {
+                Err(e) => self.panel_notice = Some((true, e)),
+                Ok(v) => {
+                    let a = panel::parse_answer(&v);
+                    if let Some(t) = a.ui {
+                        self.view.set_tree(t);
+                    }
+                    if let Some(n) = a.notice {
+                        self.panel_notice = Some((false, n));
+                    }
+                    if let (Some(c), Some(s)) = (a.context, &self.session) {
+                        s.set_context(format!("[{}] {c}", who.title));
+                    }
+                    if let Some(ask) = a.ask {
+                        self.input = ask;
+                        self.focus_input = true;
+                    }
+                    if let Some(f) = a.open {
+                        self.files.open(std::path::Path::new(&f));
+                    }
+                }
+            }
+            // the next waiting request
+            if let Some((m, p)) = self.panel_queue.pop_front() {
+                self.panel_request(&m, p);
+            }
+        }
+    }
+
+    /// The open plugin panel, on the right.
+    fn panel_ui(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui.ctx());
+        let Some(info) = self.open_panel.clone() else {
+            return;
+        };
+        ui.add_space(4.0);
+        ui.label(RichText::new("Plugins").size(12.0).color(p.text3));
+        let mut switch = None;
+        ui.horizontal(|ui| {
+            ui.set_height(36.0);
+            for pi in &self.panels {
+                let on = *pi == info;
+                let r = ui
+                    .add(egui::Button::selectable(
+                        on,
+                        RichText::new(&pi.title).font(medium(14.0)),
+                    ))
+                    .on_hover_text(format!("From the plugin {}", pi.server));
+                if r.clicked() && !on {
+                    switch = Some(pi.clone());
+                }
+            }
+            if self.panel_loading {
+                ui.add(egui::Spinner::new().size(12.0).color(p.text3));
+                // a slow plugin says how long it is taking
+                if let Some(t) = self.panel_since
+                    && t.elapsed().as_secs() >= 2
+                {
+                    ui.label(
+                        RichText::new(format!("{} s", t.elapsed().as_secs()))
+                            .size(12.0)
+                            .color(p.text3),
+                    );
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(500));
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_button(ui, Icon::Cross, 28.0, "Close the panel").clicked() {
+                    self.close_panel();
+                }
+                if !info.server.is_empty()
+                    && ui
+                        .small_button("Reload")
+                        .on_hover_text(
+                            "Start the plugins again (a plugin being made is built first)",
+                        )
+                        .clicked()
+                    && !self.running
+                {
+                    self.start();
+                }
+                if !info.server.is_empty() && ui.small_button("Refresh").clicked() {
+                    self.render_panel();
+                }
+            });
+        });
+        if let Some(pi) = switch {
+            self.open(pi);
+            return;
+        }
+        if self.open_panel.is_none() {
+            return;
+        }
+        if let Some((err, text)) = self.panel_notice.clone() {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(&text).size(12.5).color(if err {
+                        p.error
+                    } else {
+                        p.success
+                    }))
+                    .wrap(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icon_button(ui, Icon::Cross, 20.0, "").clicked() {
+                        self.panel_notice = None;
+                    }
+                });
+            });
+        }
+        ui.separator();
+        if info.server.is_empty() {
+            self.files.tree_ui(ui, &p);
+            return;
+        }
+        let events = egui::ScrollArea::vertical()
+            .id_salt("plugin-panel")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.view.tree.is_null() && !self.panel_loading {
+                    ui.label(RichText::new("The plugin drew nothing.").color(p.text3));
+                }
+                self.view.show(ui)
+            })
+            .inner;
+        for e in events {
+            let params = e.params(&info.id, &self.view.state);
+            self.panel_request(panel::EVENT, params);
         }
     }
 
@@ -984,12 +1396,18 @@ impl App {
 
     fn open_settings(&mut self, section: Section) {
         let servers = self.cfg.servers().into_iter().map(draft).collect();
+        let (list, errors) = plugins::discover(&self.project);
         self.settings = Some(Settings {
             section,
             cfg: self.cfg.clone(),
             servers,
             test: None,
             test_result: String::new(),
+            plugins: PluginsDraft {
+                list,
+                errors,
+                ..Default::default()
+            },
         });
     }
 
@@ -1009,6 +1427,26 @@ impl eframe::App for App {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root.ctx().clone();
         self.pump();
+        self.pump_panel();
+        self.pump_update();
+        self.files.poll();
+        // Ctrl+= / Ctrl+- are remembered for the next start
+        let z = ctx.zoom_factor();
+        if (z - self.cfg.zoom()).abs() > 0.01 {
+            self.cfg.zoom = z;
+            let _ = self.cfg.save();
+        }
+        if self.files.loading() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if !self.files.tabs.is_empty()
+            || self
+                .open_panel
+                .as_ref()
+                .is_some_and(|p| p.server.is_empty())
+        {
+            // open files follow the disk (the agent changes them)
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
         let p = pal(ctx);
 
         // a long paste into the input becomes an attachment, like a file
@@ -1054,6 +1492,19 @@ impl eframe::App for App {
                 .show(root, |ui| self.sidebar_ui(ui));
         }
 
+        if self.open_panel.is_some() {
+            egui::Panel::right("plugin-panel")
+                .default_size(380.0)
+                .resizable(true)
+                .frame(
+                    Frame::new()
+                        .fill(p.base)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .inner_margin(Margin::symmetric(14, 6)),
+                )
+                .show(root, |ui| self.panel_ui(ui));
+        }
+
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.base))
             .show(root, |ui| {
@@ -1069,6 +1520,20 @@ impl eframe::App for App {
                     ui.label(RichText::new(self.project_name()).font(medium(BODY)));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(16.0);
+                        if self.open_panel.is_none()
+                            && !self.panels.is_empty()
+                            && ui
+                                .button("Plugins")
+                                .on_hover_text("Show the plugins' panels on the right")
+                                .clicked()
+                        {
+                            let pi = self
+                                .last_panel
+                                .clone()
+                                .filter(|l| self.panels.contains(l))
+                                .unwrap_or_else(|| self.panels[0].clone());
+                            self.open(pi);
+                        }
                         let total = self.usage.prompt_tokens + self.usage.completion_tokens;
                         if total > 0 {
                             let mut s = short_tokens(total);
@@ -1080,6 +1545,15 @@ impl eframe::App for App {
                     });
                 });
 
+                // open files: tabs beside the chat
+                if !self.files.tabs.is_empty() {
+                    self.files.tabs_ui(ui, &p);
+                    ui.add_space(2.0);
+                }
+                if self.files.active.is_some() {
+                    self.files.view_ui(ui, &p);
+                    return;
+                }
                 let hero = self.turns.is_empty();
                 if hero {
                     self.hero_ui(ui);
@@ -1351,9 +1825,11 @@ impl App {
                 ui.add(egui::Spinner::new().size(12.0).color(p.text3));
             }
         });
-        let bottom = 52.0;
+        // the tools take what they need, up to a third; the files get the rest
+        let bottom = 52.0 + if self.update_shown() { 120.0 } else { 0.0 };
         egui::ScrollArea::vertical()
-            .max_height((ui.available_height() - bottom).max(60.0))
+            .id_salt("sidebar-tools")
+            .max_height((ui.available_height() / 3.0).max(60.0))
             .show(ui, |ui| {
                 for (i, s) in self.servers.clone().iter().enumerate() {
                     let trailing = if s.error.is_some() {
@@ -1414,6 +1890,19 @@ impl App {
                     );
                 }
             });
+        ui.add_space(14.0);
+        ui.label(RichText::new("   Files").size(12.0).color(p.text3));
+        ui.add_space(2.0);
+        let h = (ui.available_height() - bottom).max(80.0);
+        let w = ui.available_width();
+        ui.allocate_ui(egui::vec2(w, h), |ui| {
+            ui.set_min_height(h);
+            Frame::new()
+                .inner_margin(Margin { left: 8, right: 0, top: 0, bottom: 0 })
+                .show(ui, |ui| self.files.tree_ui(ui, &p));
+        });
+        ui.add_space(8.0);
+        self.update_ui(ui);
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             if nav_row(ui, Icon::Gear, "Settings", "", false).clicked() {
                 self.open_settings(Section::Models);
@@ -1900,11 +2389,7 @@ impl App {
         {
             let t = crate::llm::strip_dsml(t);
             ui.add_space(6.0);
-            ui.add(
-                egui::Label::new(RichText::new(t.trim()).size(BODY + 1.0))
-                    .selectable(true)
-                    .wrap(),
-            );
+            crate::markdown::show(ui, t.trim(), BODY + 1.0, p.text, &p);
         }
         if !open {
             // notices (limits, saves, missing tools) stay visible when folded
@@ -1962,11 +2447,7 @@ impl App {
                     return;
                 }
                 ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(RichText::new(t.trim()).size(BODY).color(p.text2))
-                        .selectable(true)
-                        .wrap(),
-                );
+                crate::markdown::show(ui, t.trim(), BODY, p.text2, &p);
                 ui.add_space(4.0);
             }
             Step::Notice(t) => {
@@ -2142,6 +2623,7 @@ impl App {
                                     ui.add_space(20.0);
                                     for (s, icon, label) in [
                                         (Section::Models, Icon::Model, "Models"),
+                                        (Section::Plugins, Icon::Doc, "Plugins"),
                                         (Section::Servers, Icon::Server, "MCP servers"),
                                         (Section::General, Icon::Gear, "General"),
                                     ] {
@@ -2196,6 +2678,9 @@ impl App {
                                         .auto_shrink([false, false])
                                         .show(ui, |ui| match st.section {
                                             Section::Models => models_section(ui, st),
+                                            Section::Plugins => {
+                                                plugins_section(ui, st, &self.project)
+                                            }
                                             Section::Servers => servers_section(ui, st),
                                             Section::General => general_section(ui, st),
                                         });
@@ -2244,17 +2729,31 @@ impl App {
             if !cfg.api_key.is_empty() && cfg.api_key != self.cfg.api_key {
                 cfg.key_from_env = false;
             }
+            let open = st.plugins.open.take();
             match cfg.save() {
                 Ok(()) => {
                     apply_theme(ctx, &cfg.theme);
                     self.cfg = cfg;
                     self.settings = None;
+                    if let Some(dir) = open {
+                        self.project = dir;
+                        self.new_chat();
+                    }
                     self.start();
                 }
                 Err(e) => st.test_result = format!("Not saved: {e}"),
             }
         } else if close {
+            let open = st.plugins.open.take();
+            let changed = st.plugins.changed;
             self.settings = None;
+            if let Some(dir) = open {
+                self.project = dir;
+                self.new_chat();
+                self.start();
+            } else if changed {
+                self.start();
+            }
         }
     }
 }
@@ -2783,16 +3282,200 @@ fn servers_section(ui: &mut egui::Ui, st: &mut Settings) {
                 open: true,
             });
         }
-        if button(ui, "+ ViDE tools", false, true).clicked() {
-            st.servers.push(draft(ServerConfig::vide()));
-        }
-        if button(ui, "+ ViDE Studio", false, true).clicked() {
-            st.servers.push(draft(ServerConfig::vide_studio()));
-        }
     });
     ui.add_space(6.0);
     ui.label(
-        RichText::new("{project} is the project folder, {config} the config folder.")
+        RichText::new("{project} is the project folder, {config} the config folder. ViDE's panels come from the vide-dev plugin (Plugins).")
+            .size(12.0)
+            .color(p.text3),
+    );
+}
+
+fn plugins_section(ui: &mut egui::Ui, st: &mut Settings, project: &std::path::Path) {
+    let p = pal(ui.ctx());
+    section_title(
+        ui,
+        "Plugins",
+        "Tools for the agent and panels for this window. ViDE is the vide-dev plugin.",
+    );
+    let pl = &mut st.plugins;
+    if let Some(rx) = &pl.working
+        && let Ok(r) = rx.try_recv()
+    {
+        pl.working = None;
+        pl.message = Some(match r {
+            Ok(m) => (false, m),
+            Err(e) => (true, e),
+        });
+        let (list, errors) = plugins::discover(project);
+        pl.list = list;
+        pl.errors = errors;
+        pl.changed = true;
+    }
+    let mut remove = None;
+    for (i, plug) in pl.list.iter().enumerate() {
+        let m = &plug.manifest;
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                let mut on = !st.cfg.disabled_plugins.contains(&m.id);
+                if ui.checkbox(&mut on, "").changed() {
+                    st.cfg.disabled_plugins.retain(|d| d != &m.id);
+                    if !on {
+                        st.cfg.disabled_plugins.push(m.id.clone());
+                    }
+                }
+                ui.label(RichText::new(plug.label()).font(medium(16.0)));
+                ui.label(RichText::new(&m.version).size(BODY).color(p.text3));
+                let origin = match plug.origin {
+                    Origin::Builtin => "built in",
+                    Origin::Installed => "installed",
+                    Origin::Dev => "this folder",
+                };
+                ui.label(RichText::new(origin).size(12.0).color(p.accent));
+                if plug.origin == Origin::Installed {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, Icon::Cross, 28.0, "Remove").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+            });
+            if !m.description.is_empty() {
+                ui.add(
+                    egui::Label::new(RichText::new(&m.description).size(SECONDARY).color(p.text2))
+                        .wrap(),
+                );
+            }
+            if !m.permissions.is_empty() {
+                ui.label(
+                    RichText::new(format!("Asks for: {}", m.permissions.join(", ")))
+                        .size(12.0)
+                        .color(p.text3),
+                );
+            }
+        });
+    }
+    if let Some(i) = remove {
+        let id = pl.list[i].manifest.id.clone();
+        pl.message = Some(match plugins::remove(&id) {
+            Ok(()) => (false, format!("Removed {id}")),
+            Err(e) => (true, e),
+        });
+        pl.list.remove(i);
+        pl.changed = true;
+    }
+    for e in &pl.errors {
+        ui.label(RichText::new(e).size(12.0).color(p.error));
+    }
+
+    // installing: pick a folder, read what it asks for, then yes
+    if let Some((dir, m)) = pl.pending.clone() {
+        card(ui, |ui| {
+            ui.label(RichText::new(format!("Install {} {}?", m.id, m.version)).font(medium(BODY)));
+            ui.label(
+                RichText::new(dir.display().to_string())
+                    .size(12.0)
+                    .color(p.text3),
+            );
+            if !m.description.is_empty() {
+                ui.label(RichText::new(&m.description).size(SECONDARY));
+            }
+            ui.label(
+                RichText::new(format!(
+                    "It runs as a program with your rights. It asks for: {}.{}",
+                    if m.permissions.is_empty() {
+                        "nothing".to_string()
+                    } else {
+                        m.permissions.join(", ")
+                    },
+                    if m.build.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" It is built with: {}.", m.build.join(" "))
+                    }
+                ))
+                .size(SECONDARY)
+                .color(p.warn),
+            );
+            ui.horizontal(|ui| {
+                if button(ui, "Install", true, pl.working.is_none()).clicked() {
+                    let (tx, rx) = channel();
+                    let src = dir.clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(
+                            plugins::install(&src).map(|p| format!("Installed {}", p.manifest.id)),
+                        );
+                    });
+                    pl.working = Some(rx);
+                    pl.pending = None;
+                }
+                if button(ui, "Cancel", false, true).clicked() {
+                    pl.pending = None;
+                }
+            });
+        });
+    }
+    ui.horizontal(|ui| {
+        if button(ui, "Install from a folder…", false, pl.working.is_none()).clicked()
+            && let Some(d) = rfd::FileDialog::new().pick_folder()
+        {
+            match plugins::read_manifest(&d) {
+                Ok(m) => pl.pending = Some((d, m)),
+                Err(e) => pl.message = Some((true, e)),
+            }
+        }
+        if button(ui, "Open the plugins folder", false, true).clicked() {
+            let d = plugins::plugins_dir();
+            let _ = std::fs::create_dir_all(&d);
+            let _ = std::process::Command::new("xdg-open").arg(d).spawn();
+        }
+        if pl.working.is_some() {
+            ui.add(egui::Spinner::new().size(14.0));
+        }
+    });
+    ui.add_space(8.0);
+    card(ui, |ui| {
+        ui.label(RichText::new("Make a plugin with videx").font(medium(BODY)));
+        ui.label(
+            RichText::new("A Go plugin with a tool and a panel. videx opens it, and the agent can change it, build it and you press Reload.")
+                .size(SECONDARY)
+                .color(p.text2),
+        );
+        ui.horizontal(|ui| {
+            input(ui, &mut pl.new_id, "my-plugin", false);
+        });
+        let ok = plugins::check(&plugins::Manifest {
+            id: pl.new_id.clone(),
+            version: "0.1.0".into(),
+            command: "x".into(),
+            ..Default::default()
+        })
+        .is_ok();
+        if button(ui, "Make it in a folder…", true, ok).clicked()
+            && let Some(parent) = rfd::FileDialog::new().pick_folder()
+        {
+            match plugins::scaffold(&parent, &pl.new_id) {
+                Ok(dir) => {
+                    pl.message = Some((
+                        false,
+                        format!("Made {}: close the settings to open it", dir.display()),
+                    ));
+                    pl.open = Some(dir);
+                }
+                Err(e) => pl.message = Some((true, e)),
+            }
+        }
+    });
+    if let Some((err, m)) = &pl.message {
+        ui.label(
+            RichText::new(m)
+                .size(SECONDARY)
+                .color(if *err { p.error } else { p.success }),
+        );
+    }
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new("videx-store (signed plugins, paid ones through ViDe Pay) comes later.")
             .size(12.0)
             .color(p.text3),
     );
