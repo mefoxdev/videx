@@ -1,0 +1,26 @@
+[package]
+name = "videx-agent"
+version = "0.1.0"
+edition = "2024"
+description = "An AI agent that works through MCP tools: chat window (egui), terminal, and a JSON-lines protocol for embedding (Go client included)"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/mefoxdev/videx-agent"
+
+[[bin]]
+name = "videx-agent"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard", "links"] }
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
+rfd = "0.18"
+image = { version = "0.25", default-features = false, features = ["png"] }
+ureq = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+dirs = "6"
+
+[profile.release]
+lto = "thin"
+strip = true
