@@ -851,7 +851,11 @@ impl App {
         self.connecting = true;
         self.remember_project();
         self.files.set_root(self.project.clone());
-        if self.teams.as_ref().is_some_and(|t| !t.is_for(&self.project)) {
+        if self
+            .teams
+            .as_ref()
+            .is_some_and(|t| !t.is_for(&self.project))
+        {
             self.teams = None;
             self.teams_open = false;
         }
