@@ -23,6 +23,8 @@ dirs = "6"
 sha2 = "0.10"
 pulldown-cmark = { version = "0.13", default-features = false }
 flate2 = "1"
+# the project format and the team model, from the ViDE repository beside this one
+vide-formats = { path = "../ViDE/crates/vide-formats" }
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "flac", "vorbis", "ogg", "wav", "pcm", "aac", "isomp4", "alac", "mkv", "adpcm"] }
 
 [profile.release]

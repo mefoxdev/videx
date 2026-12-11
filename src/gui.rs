@@ -271,6 +271,7 @@ pub(crate) enum Icon {
     Warning,
     Doc,
     Lines,
+    Teams,
 }
 
 pub(crate) fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -287,6 +288,12 @@ pub(crate) fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: 
         }
     };
     match icon {
+        Icon::Teams => {
+            painter.circle_stroke(p(5.5, 5.5), 2.2 * s, st);
+            painter.circle_stroke(p(11.0, 6.0), 1.8 * s, st);
+            poly(&[p(2.0, 13.0), p(3.0, 10.0), p(8.0, 10.0), p(9.0, 13.0)]);
+            poly(&[p(10.5, 10.0), p(13.0, 10.0), p(14.0, 12.5)]);
+        }
         Icon::Plus => {
             line(p(8.0, 3.0), p(8.0, 13.0));
             line(p(3.0, 8.0), p(13.0, 8.0));
@@ -705,6 +712,12 @@ struct App {
 
     /// The project's files and the tabs open beside the chat.
     files: crate::files::Files,
+
+    /// The teams editor of the project, whether it is on screen, and whether
+    /// closing with unsaved teams has been refused once.
+    teams: Option<crate::teams::TeamsEditor>,
+    teams_open: bool,
+    close_refused: bool,
 }
 
 enum UpdState {
@@ -825,6 +838,9 @@ impl App {
             upd_tx,
             upd_checked: std::time::Instant::now(),
             files: crate::files::Files::new(PathBuf::new()),
+            teams: None,
+            teams_open: false,
+            close_refused: false,
         };
         app.check_update(true);
         app.start();
@@ -835,6 +851,10 @@ impl App {
         self.connecting = true;
         self.remember_project();
         self.files.set_root(self.project.clone());
+        if self.teams.as_ref().is_some_and(|t| !t.is_for(&self.project)) {
+            self.teams = None;
+            self.teams_open = false;
+        }
         if let Some(s) = &self.session {
             s.reopen(self.cfg.clone(), self.project.clone());
             return;
@@ -1328,10 +1348,30 @@ impl App {
         }
     }
 
+    fn open_teams(&mut self) {
+        if !self.teams.as_ref().is_some_and(|t| t.is_for(&self.project)) {
+            self.teams = Some(crate::teams::TeamsEditor::new(&self.project));
+        }
+        self.files.active = None;
+        self.teams_open = true;
+    }
+
+    /// Unsaved teams: show them with a warning instead of losing them.
+    fn keep_teams(&mut self, warning: &str) -> bool {
+        let Some(t) = self.teams.as_mut().filter(|t| t.dirty()) else {
+            return false;
+        };
+        t.warn(warning);
+        self.files.active = None;
+        self.teams_open = true;
+        true
+    }
+
     fn new_chat(&mut self) {
         if self.running {
             return;
         }
+        self.teams_open = false;
         if let Some(s) = &self.session {
             s.reset();
         }
@@ -1344,6 +1384,9 @@ impl App {
 
     fn pick_project(&mut self) {
         if self.running {
+            return;
+        }
+        if self.keep_teams("Save or discard the teams before opening another project.") {
             return;
         }
         if let Some(d) = rfd::FileDialog::new()
@@ -1430,6 +1473,23 @@ impl eframe::App for App {
         self.pump_panel();
         self.pump_update();
         self.files.poll();
+        if self.files.active.is_some() {
+            self.teams_open = false;
+        }
+        if self.teams_open
+            && let Some(t) = &mut self.teams
+        {
+            t.poll();
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        // the first request to close with unsaved teams shows them instead
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.close_refused
+            && self.keep_teams("Unsaved teams. Save or discard them, or close again to quit.")
+        {
+            self.close_refused = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         // Ctrl+= / Ctrl+- are remembered for the next start
         let z = ctx.zoom_factor();
         if (z - self.cfg.zoom()).abs() > 0.01 {
@@ -1552,6 +1612,14 @@ impl eframe::App for App {
                 }
                 if self.files.active.is_some() {
                     self.files.view_ui(ui, &p);
+                    return;
+                }
+                if self.teams_open
+                    && let Some(t) = &mut self.teams
+                {
+                    if t.ui(ui, &p) {
+                        self.teams_open = false;
+                    }
                     return;
                 }
                 let hero = self.turns.is_empty();
@@ -1813,6 +1881,13 @@ impl App {
             .clicked()
         {
             self.pick_project();
+        }
+        if self.project.join(crate::teams::PROJECT_FILE).is_file() {
+            let unsaved = self.teams.as_ref().is_some_and(|t| t.dirty());
+            let mark = if unsaved { "unsaved" } else { "" };
+            if nav_row(ui, Icon::Teams, "Teams", mark, self.teams_open).clicked() {
+                self.open_teams();
+            }
         }
         if !self.turns.is_empty() {
             let title = self.turns[0].user.lines().next().unwrap_or("").to_string();

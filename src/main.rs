@@ -16,6 +16,7 @@ mod media;
 mod native;
 mod plugin;
 mod plugins;
+mod teams;
 mod ui;
 mod update;
 mod vimg;
