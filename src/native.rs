@@ -671,7 +671,7 @@ fn clean_env(cmd: &mut Command) {
 fn kill_tree(child: &mut std::process::Child) {
     // the command runs in its own process group: stop all of it
     let _ = Command::new("kill")
-        .args(["-KILL", &format!("-{}", child.id())])
+        .args(["-KILL", "--", &format!("-{}", child.id())])
         .stderr(Stdio::null())
         .status();
     let _ = child.kill();
