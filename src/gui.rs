@@ -76,7 +76,7 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-fn alpha(c: Color32, a: f32) -> Color32 {
+pub(crate) fn alpha(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (a * 255.0) as u8)
 }
 
@@ -141,8 +141,8 @@ pub(crate) fn pal(ctx: &egui::Context) -> Pal {
 }
 
 const COLUMN: f32 = 748.0; // the conversation's width
-const BODY: f32 = 14.0;
-const SECONDARY: f32 = 13.0;
+pub(crate) const BODY: f32 = 14.0;
+pub(crate) const SECONDARY: f32 = 13.0;
 
 pub(crate) fn medium(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("medium".into()))
@@ -700,6 +700,8 @@ struct App {
     focus_input: bool,
 
     settings: Option<Settings>,
+    /// The Login button and its panel (sidebar, bottom).
+    login: crate::login::LoginUi,
 
     /// The plugins' panels, the open one and what it shows.
     panels: Vec<PanelInfo>,
@@ -955,6 +957,7 @@ impl App {
             sidebar: true,
             focus_input: true,
             settings: None,
+            login: Default::default(),
             panels: vec![],
             open_panel: None,
             view: panel::View::default(),
@@ -1823,7 +1826,15 @@ impl eframe::App for App {
                     });
             });
 
+        let had_settings = self.settings.is_some();
         self.settings_ui(ctx);
+        if had_settings && self.settings.is_none() {
+            // Settings → Account may have signed in or out
+            self.login.reload();
+        }
+        if self.sidebar {
+            self.login.panel_ui(ctx);
+        }
     }
 }
 
@@ -2132,9 +2143,23 @@ impl App {
         ui.add_space(8.0);
         self.update_ui(ui);
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            if nav_row(ui, Icon::Gear, "Settings", "", false).clicked() {
-                self.open_settings(Section::Models);
-            }
+            ui.horizontal(|ui| {
+                let w = ui.available_width();
+                let mut settings = false;
+                ui.allocate_ui_with_layout(
+                    vec2((w - 128.0).max(100.0), 36.0),
+                    Layout::top_down(Align::Min),
+                    |ui| settings = nav_row(ui, Icon::Gear, "Settings", "", false).clicked(),
+                );
+                if settings {
+                    self.open_settings(Section::Models);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let crate::login::Action::OpenAccount = self.login.button_ui(ui) {
+                        self.open_settings(Section::Account);
+                    }
+                });
+            });
         });
     }
 
@@ -3092,7 +3117,7 @@ fn row(
     r
 }
 
-fn truncate_to(ui: &egui::Ui, s: &str, width: f32) -> String {
+pub(crate) fn truncate_to(ui: &egui::Ui, s: &str, width: f32) -> String {
     let font = FontId::proportional(SECONDARY);
     let fits = |t: &str| {
         ui.painter()

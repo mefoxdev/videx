@@ -11,6 +11,7 @@ mod config;
 mod files;
 mod gui;
 mod llm;
+mod login;
 mod markdown;
 mod mcp;
 mod media;

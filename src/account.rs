@@ -170,29 +170,102 @@ pub fn login(open: impl FnOnce(&str), cancel: &Arc<AtomicBool>) -> Result<Saved,
     };
     drop(listener);
 
-    let body = serde_json::json!({"code": code, "verifier": verifier}).to_string();
+    redeem(
+        &server,
+        serde_json::json!({"code": code, "verifier": verifier}),
+    )
+    .map_err(|(_, m)| m)
+}
+
+/// Trades a code (or, for a QR code, the state) and the verifier for a
+/// session and saves it. Err((the server's error code, a message)).
+fn redeem(server: &str, body: serde_json::Value) -> Result<Saved, (String, String)> {
     let mut resp = agent()
         .post(&format!("{server}/api/auth/token"))
         .header("Content-Type", "application/json")
-        .send(body.as_bytes())
-        .map_err(|e| format!("{server} could not be reached: {e}"))?;
+        .send(body.to_string().as_bytes())
+        .map_err(|e| (String::new(), format!("{server} could not be reached: {e}")))?;
     let status = resp.status().as_u16();
     let v: serde_json::Value = serde_json::from_reader(resp.body_mut().as_reader().take(64 << 10))
-        .map_err(|e| format!("{server} sent a bad answer ({status}): {e}"))?;
+        .map_err(|e| {
+            (
+                String::new(),
+                format!("{server} sent a bad answer ({status}): {e}"),
+            )
+        })?;
     if status != 200 {
-        return Err(api_message(&v, status));
+        return Err((
+            v["error"].as_str().unwrap_or("").to_string(),
+            api_message(&v, status),
+        ));
     }
     let saved = Saved {
-        server,
+        server: server.to_string(),
         token: v["token"].as_str().unwrap_or("").into(),
         account: serde_json::from_value(v["account"].clone())
-            .map_err(|e| format!("the account in the answer: {e}"))?,
+            .map_err(|e| (String::new(), format!("the account in the answer: {e}")))?,
     };
     if saved.token.is_empty() {
-        return Err("the server sent no token".into());
+        return Err((String::new(), "the server sent no token".into()));
     }
-    save(&saved)?;
+    save(&saved).map_err(|e| (String::new(), e))?;
     Ok(saved)
+}
+
+/// Signing in on a phone: a QR code with the sign-in address. The site keeps
+/// the result, and videx asks for it with the state and the verifier (the
+/// verifier never leaves videx). A QR code is good for 10 minutes; show a
+/// new one after `expired`.
+#[derive(Debug)]
+pub struct QrLogin {
+    pub url: String,
+    server: String,
+    state: String,
+    verifier: String,
+    started: Instant,
+}
+
+/// How often to ask the site whether the phone has signed in.
+pub const QR_POLL: Duration = Duration::from_secs(2);
+
+impl QrLogin {
+    pub fn new() -> Result<QrLogin, String> {
+        let server = server();
+        let verifier = random(32)?;
+        let state = random(24)?;
+        Ok(QrLogin {
+            url: format!(
+                "{server}/login?mode=qr&state={state}&challenge={}&challenge_method=S256",
+                s256(&verifier)
+            ),
+            server,
+            state,
+            verifier,
+            started: Instant::now(),
+        })
+    }
+
+    /// A little less than the site keeps it.
+    pub fn expired(&self) -> bool {
+        self.started.elapsed() > LOGIN_WAIT - Duration::from_secs(30)
+    }
+
+    /// Ok(None): the phone has not signed in yet (or the code was not
+    /// opened yet); Ok(Some): signed in and saved.
+    pub fn poll(&self) -> Result<Option<Saved>, String> {
+        match redeem(
+            &self.server,
+            serde_json::json!({"state": self.state, "verifier": self.verifier}),
+        ) {
+            Ok(s) => Ok(Some(s)),
+            // not opened yet (the site has not heard of it) or not finished
+            Err((e, _)) if e == "authorization_pending" || e == "invalid_grant" => Ok(None),
+            Err((e, _)) if e == "access_denied" || e == "denied" => {
+                Err("signing in was cancelled on Telegram's page".into())
+            }
+            Err((_, m)) => Err(m),
+        }
+    }
 }
 
 fn api_message(v: &serde_json::Value, status: u16) -> String {
@@ -442,5 +515,36 @@ mod tests {
             assert_eq!(callback(stream, "st"), want, "{req}");
             assert!(t.join().unwrap().contains(page), "{req}");
         }
+    }
+
+    /// The QR sign-in against a running vide-site whose Telegram agrees at
+    /// once (a test server): VIDEX_E2E=1 VIDEX_ACCOUNT_SERVER=… with
+    /// XDG_CONFIG_HOME pointing at a scratch folder.
+    #[test]
+    #[ignore]
+    fn qr_sign_in_e2e() {
+        if std::env::var("VIDEX_E2E").is_err() {
+            return;
+        }
+        let qr = QrLogin::new().unwrap();
+        assert!(qr.poll().unwrap().is_none(), "nothing before the phone");
+        // the phone: the confirm page, then its link through Telegram
+        let mut r = agent().get(&qr.url).call().unwrap();
+        let page = r.body_mut().read_to_string().unwrap();
+        assert!(page.contains("your own screen"), "{page}");
+        let href = page
+            .split("href=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let href = href.replace("&amp;", "&").replace("&#43;", "+");
+        let mut r = agent().get(&href).call().unwrap();
+        let done = r.body_mut().read_to_string().unwrap();
+        assert!(done.contains("Signed in"), "{done}");
+        let s = qr.poll().unwrap().expect("signed in after the phone");
+        assert!(s.token.starts_with("vt_"));
+        assert_eq!(load().unwrap().token, s.token);
     }
 }

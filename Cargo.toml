@@ -22,6 +22,7 @@ base64 = "0.22"
 dirs = "6"
 sha2 = "0.10"
 getrandom = "0.4"
+qrcodegen = "1.8"
 pulldown-cmark = { version = "0.13", default-features = false }
 flate2 = "1"
 # the project format and the team model, from the ViDE repository beside this one
