@@ -5,6 +5,7 @@
 //! approval card when a tool waits for the person, and settings as a dialog
 //! with a section list.
 
+use crate::account;
 use crate::agent::{Event, ServerStatus, Session, Usage};
 use crate::attach::{self, Attachment, Kind};
 use crate::config::{self, Config, ServerConfig};
@@ -19,6 +20,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -272,6 +274,7 @@ pub(crate) enum Icon {
     Doc,
     Lines,
     Teams,
+    User,
 }
 
 pub(crate) fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -288,6 +291,17 @@ pub(crate) fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: 
         }
     };
     match icon {
+        Icon::User => {
+            painter.circle_stroke(p(8.0, 5.5), 2.8 * s, st);
+            poly(&[
+                p(2.5, 14.0),
+                p(3.5, 11.0),
+                p(6.0, 9.8),
+                p(10.0, 9.8),
+                p(12.5, 11.0),
+                p(13.5, 14.0),
+            ]);
+        }
         Icon::Teams => {
             painter.circle_stroke(p(5.5, 5.5), 2.2 * s, st);
             painter.circle_stroke(p(11.0, 6.0), 1.8 * s, st);
@@ -654,6 +668,7 @@ impl Turn {
 
 #[derive(PartialEq, Clone, Copy)]
 enum Section {
+    Account,
     Models,
     Plugins,
     Servers,
@@ -740,6 +755,125 @@ struct Settings {
     test: Option<Receiver<Result<(), String>>>,
     test_result: String,
     plugins: PluginsDraft,
+    account: AccountDraft,
+}
+
+/// The ViDE account in Settings: what is saved, and a sign-in, refresh or
+/// sign-out running in the background.
+#[derive(Default)]
+struct AccountDraft {
+    saved: Option<account::Saved>,
+    job: Option<(Receiver<AccountJob>, Arc<AtomicBool>)>,
+    /// Signing in: the address the browser was sent to (to open it again).
+    url: Option<String>,
+    message: Option<(bool, String)>,
+}
+
+enum AccountJob {
+    Url(String),
+    Login(Result<account::Saved, String>),
+    Refresh(Result<account::Saved, String>),
+    Logout(Result<(), String>),
+}
+
+impl Drop for AccountDraft {
+    /// Closing the settings stops a sign-in that is still waiting.
+    fn drop(&mut self) {
+        if let Some((_, cancel)) = &self.job {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl AccountDraft {
+    fn start(
+        &mut self,
+        ctx: &egui::Context,
+        f: impl FnOnce(&Sender<AccountJob>, &Arc<AtomicBool>) + Send + 'static,
+    ) {
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c = cancel.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            f(&tx, &c);
+            ctx.request_repaint();
+        });
+        self.job = Some((rx, cancel));
+        self.message = None;
+    }
+
+    fn login(&mut self, ctx: &egui::Context) {
+        let repaint = ctx.clone();
+        self.start(ctx, move |tx, cancel| {
+            let r = account::login(
+                |url| {
+                    let _ = tx.send(AccountJob::Url(url.to_string()));
+                    repaint.request_repaint();
+                    let _ = account::open_browser(url);
+                },
+                cancel,
+            );
+            let _ = tx.send(AccountJob::Login(r));
+        });
+    }
+
+    fn refresh(&mut self, ctx: &egui::Context) {
+        let Some(s) = self.saved.clone() else { return };
+        self.start(ctx, move |tx, _| {
+            let _ = tx.send(AccountJob::Refresh(account::refresh(&s)));
+        });
+    }
+
+    fn logout(&mut self, ctx: &egui::Context) {
+        self.start(ctx, |tx, _| {
+            let _ = tx.send(AccountJob::Logout(account::logout()));
+        });
+    }
+
+    fn poll(&mut self) {
+        let Some((rx, _)) = &self.job else { return };
+        while let Ok(j) = rx.try_recv() {
+            match j {
+                AccountJob::Url(u) => self.url = Some(u),
+                AccountJob::Login(r) => {
+                    self.job = None;
+                    self.url = None;
+                    match r {
+                        Ok(s) => {
+                            self.message =
+                                Some((false, format!("Signed in as {}.", s.account.label())));
+                            self.saved = Some(s);
+                        }
+                        Err(e) => self.message = Some((true, e)),
+                    }
+                    return;
+                }
+                AccountJob::Refresh(r) => {
+                    self.job = None;
+                    match r {
+                        Ok(s) => self.saved = Some(s),
+                        Err(e) => {
+                            if e == account::SIGNED_OUT {
+                                self.saved = None;
+                            }
+                            self.message = Some((true, e));
+                        }
+                    }
+                    return;
+                }
+                AccountJob::Logout(r) => {
+                    self.job = None;
+                    self.saved = None;
+                    self.message = Some(match r {
+                        Ok(()) => (false, "Signed out.".into()),
+                        Err(e) => (true, e),
+                    });
+                    return;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1455,7 +1589,17 @@ impl App {
                 errors,
                 ..Default::default()
             },
+            account: AccountDraft {
+                saved: account::load(),
+                job: None,
+                url: None,
+                message: None,
+            },
         });
+        if let Some(st) = &mut self.settings {
+            // the name or the username may have changed on Telegram
+            st.account.refresh(&self.ctx);
+        }
     }
 
     fn project_name(&self) -> String {
@@ -1977,7 +2121,12 @@ impl App {
         ui.allocate_ui(egui::vec2(w, h), |ui| {
             ui.set_min_height(h);
             Frame::new()
-                .inner_margin(Margin { left: 8, right: 0, top: 0, bottom: 0 })
+                .inner_margin(Margin {
+                    left: 8,
+                    right: 0,
+                    top: 0,
+                    bottom: 0,
+                })
                 .show(ui, |ui| self.files.tree_ui(ui, &p));
         });
         ui.add_space(8.0);
@@ -2701,6 +2850,7 @@ impl App {
                                     ui.label(RichText::new("  Settings").font(medium(20.0)));
                                     ui.add_space(20.0);
                                     for (s, icon, label) in [
+                                        (Section::Account, Icon::User, "Account"),
                                         (Section::Models, Icon::Model, "Models"),
                                         (Section::Plugins, Icon::Doc, "Plugins"),
                                         (Section::Servers, Icon::Server, "MCP servers"),
@@ -2756,6 +2906,7 @@ impl App {
                                         .max_height(ui.available_height() - footer)
                                         .auto_shrink([false, false])
                                         .show(ui, |ui| match st.section {
+                                            Section::Account => account_section(ui, st),
                                             Section::Models => models_section(ui, st),
                                             Section::Plugins => {
                                                 plugins_section(ui, st, &self.project)
@@ -3558,6 +3709,104 @@ fn plugins_section(ui: &mut egui::Ui, st: &mut Settings, project: &std::path::Pa
             .size(12.0)
             .color(p.text3),
     );
+}
+
+fn account_section(ui: &mut egui::Ui, st: &mut Settings) {
+    let p = pal(ui.ctx());
+    section_title(
+        ui,
+        "ViDE account",
+        "Sign in with Telegram. The account is made the first time and is bound to your Telegram; there is no password.",
+    );
+    let a = &mut st.account;
+    a.poll();
+    let ctx = ui.ctx().clone();
+    let busy = a.job.is_some();
+    card(ui, |ui| {
+        match &a.saved {
+            Some(s) => {
+                let acc = &s.account;
+                ui.label(RichText::new(acc.label()).font(medium(BODY)));
+                ui.add_space(4.0);
+                egui::Grid::new("account")
+                    .num_columns(2)
+                    .spacing([24.0, 6.0])
+                    .show(ui, |ui| {
+                        let row = |ui: &mut egui::Ui, k: &str, v: String| {
+                            ui.label(RichText::new(k).size(SECONDARY).color(p.text2));
+                            ui.label(RichText::new(v).size(SECONDARY));
+                            ui.end_row();
+                        };
+                        row(ui, "ViDE account", acc.id.clone());
+                        row(
+                            ui,
+                            "Telegram",
+                            if acc.telegram.username.is_empty() {
+                                format!("id {}", acc.telegram.id)
+                            } else {
+                                format!("@{} · id {}", acc.telegram.username, acc.telegram.id)
+                            },
+                        );
+                        row(ui, "Server", s.server.clone());
+                    });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if button(ui, "Sign out", false, !busy).clicked() {
+                        a.logout(&ctx);
+                    }
+                });
+            }
+            None => {
+                ui.label(RichText::new("Not signed in").font(medium(BODY)));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "The browser opens Telegram's page; confirm there, and videx is signed in.",
+                    )
+                    .size(SECONDARY)
+                    .color(p.text3),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if a.url.is_some() {
+                        ui.spinner();
+                        ui.label(RichText::new("Waiting for the browser…").size(SECONDARY));
+                        if button(ui, "Open again", false, true).clicked()
+                            && let Some(u) = &a.url
+                        {
+                            let _ = account::open_browser(u);
+                        }
+                        if button(ui, "Cancel", false, true).clicked()
+                            && let Some((_, c)) = &a.job
+                        {
+                            c.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    } else if button(ui, "Sign in with Telegram", true, !busy).clicked() {
+                        a.login(&ctx);
+                    }
+                });
+                if let Some(u) = &a.url {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("If no browser opened: {u}"))
+                            .size(12.0)
+                            .color(p.text3),
+                    );
+                }
+            }
+        }
+        if let Some((err, m)) = &a.message {
+            ui.add_space(8.0);
+            ui.add(
+                egui::Label::new(RichText::new(m).size(SECONDARY).color(if *err {
+                    p.error
+                } else {
+                    p.text2
+                }))
+                .wrap(),
+            );
+        }
+    });
 }
 
 fn general_section(ui: &mut egui::Ui, st: &mut Settings) {

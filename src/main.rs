@@ -4,6 +4,7 @@
 //! native window (egui), the terminal, and a JSON-lines protocol for programs
 //! that embed it (a Go client is in go/videx).
 
+mod account;
 mod agent;
 mod attach;
 mod config;
@@ -55,6 +56,10 @@ project.vide.json at it or above it).
                             folder in videx and ask the agent to build it
   serve                     the JSON-lines protocol on stdin/stdout, for
                             programs that embed the agent (see PROTOCOL.md)
+  login                     sign in to your ViDE account with Telegram (the
+                            account is made the first time; no passwords)
+  logout                    sign out
+  account                   the signed-in ViDE account
   config                    where the settings are
 
 Two toolsets: the agent's own (bash, edit, view: any project; bash runs in
@@ -114,6 +119,9 @@ fn main() {
         "serve" => serve(cfg, project),
         "plugins" => list_plugins(&cfg, &project),
         "update" => update_cmd(&cfg, &args),
+        "login" => login_cmd(),
+        "logout" => account::logout().map(|()| println!("Signed out.")),
+        "account" | "whoami" => account_cmd(),
         "plugin" => plugin_cmd(cfg, &args),
         "workspace-mcp" => workspace::serve(&dir.clone().unwrap_or_else(|| PathBuf::from("."))),
         "config" => {
@@ -343,6 +351,53 @@ fn setup(mut c: Config, args: &[String]) -> Result<(), String> {
         c.base_url,
         c.model
     );
+    Ok(())
+}
+
+fn login_cmd() -> Result<(), String> {
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let s = account::login(
+        |url| {
+            eprintln!("Signing in with Telegram. If the browser does not open, open:\n  {url}");
+            if let Err(e) = account::open_browser(url) {
+                eprintln!("{e}");
+            }
+        },
+        &cancel,
+    )?;
+    println!(
+        "Signed in to ViDE as {} (account {}).",
+        s.account.label(),
+        s.account.id
+    );
+    Ok(())
+}
+
+fn account_cmd() -> Result<(), String> {
+    let Some(s) = account::load() else {
+        println!("Not signed in. videx login signs in with Telegram.");
+        return Ok(());
+    };
+    let s = match account::refresh(&s) {
+        Ok(s) => s,
+        Err(e) if e == account::SIGNED_OUT => return Err(e),
+        Err(e) => {
+            eprintln!("({e}; showing what is saved)");
+            s
+        }
+    };
+    let a = &s.account;
+    println!("ViDE account  {}", a.id);
+    println!("name          {}", a.name);
+    if a.telegram.username.is_empty() {
+        println!("Telegram      id {}", a.telegram.id);
+    } else {
+        println!(
+            "Telegram      @{} (id {})",
+            a.telegram.username, a.telegram.id
+        );
+    }
+    println!("server        {}", s.server);
     Ok(())
 }
 

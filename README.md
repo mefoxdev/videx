@@ -112,7 +112,21 @@ videx serve                  # JSON-lines protocol (PROTOCOL.md)
 videx plugins                # the plugins
 videx plugin install ./my-tool
 videx plugin new my-tool     # a new plugin (Go) to make with the agent
+videx login                  # sign in to your ViDE account with Telegram
+videx account                # who is signed in
+videx logout
 ```
+
+## ViDE account
+
+Settings → Account → **Sign in with Telegram** (or `videx login`). The
+browser opens Telegram's page; after you confirm, videx is signed in. The
+ViDE account is made the first time and is bound to your Telegram account:
+there are no passwords. The account lives on vide.mefox.dev (vide-site);
+videx signs in as a native app does (RFC 8252: a one-time code to
+`127.0.0.1` and PKCE), and keeps the session token in
+`~/.config/videx/account.json` (0600). `VIDEX_ACCOUNT_SERVER` points at
+another server.
 
 For ViDE, Go's `videx` must be on PATH (or give its full path in the
 settings: `plugins` → `vide` → `command`). Nothing else is needed: in a folder
